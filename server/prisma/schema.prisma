@@ -44,10 +44,14 @@ enum PrioritySource {
 
 // "Queued offline" is not stored here. It only exists on the phone
 // until the request syncs, then it arrives as SUBMITTED.
+// WORK_DONE: the landlord says the job is finished, the tenant has not
+// confirmed yet. RESOLVED: the tenant confirmed the fix (only the tenant
+// can close a request, the landlord cannot).
 enum RequestStatus {
   SUBMITTED
   ASSIGNED
   IN_PROGRESS
+  WORK_DONE
   RESOLVED
   CANCELLED
 }
@@ -117,7 +121,13 @@ model MaintenanceRequest {
   createdAt  DateTime  @default(now()) // when the server received it
   reportedAt DateTime  // when the tenant pressed submit (may be earlier if offline)
   updatedAt  DateTime  @updatedAt
-  resolvedAt DateTime?
+  workDoneAt DateTime? // when the landlord last marked the work done
+  resolvedAt DateTime? // when the tenant confirmed the fix
+
+  // Tenant's verdict once the work is done.
+  rating      Int?    // 1 to 5, given when the tenant confirms the fix
+  feedback    String? @db.VarChar(500)
+  reopenCount Int     @default(0) // times the tenant said "not fixed"
 
   tenant    User               @relation("TenantRequests", fields: [tenantId], references: [id])
   unit      Unit               @relation(fields: [unitId], references: [id])

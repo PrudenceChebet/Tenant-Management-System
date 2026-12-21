@@ -71,6 +71,12 @@ async function main() {
       t: 0, title: "Front door lock stiff", category: "SECURITY", locationInUnit: "front door",
       description: "The main door lock is very stiff and sometimes the key does not turn.",
       priority: "HIGH", aiPriority: "MEDIUM", aiConfidence: 0.55, prioritySource: "LANDLORD", status: "RESOLVED", ago: 120,
+      rating: 4, feedback: "Lock works well now. Took a day longer than I hoped.",
+    },
+    {
+      t: 0, title: "Bedroom window won't close", category: "STRUCTURAL", locationInUnit: "bedroom",
+      description: "The bedroom window frame is stuck and the window does not close fully at night.",
+      priority: "MEDIUM", aiPriority: "MEDIUM", aiConfidence: 0.72, prioritySource: "AI", status: "WORK_DONE", ago: 50,
     },
   ];
 
@@ -92,20 +98,26 @@ async function main() {
         tenantId: tenant.id,
         unitId: unit.id,
         reportedAt: hours(s.ago),
-        resolvedAt: s.status === "RESOLVED" ? hours(s.ago - 24) : null,
+        workDoneAt: ["WORK_DONE", "RESOLVED"].includes(s.status) ? hours(s.ago - 24) : null,
+        resolvedAt: s.status === "RESOLVED" ? hours(s.ago - 30) : null,
+        rating: s.rating ?? null,
+        feedback: s.feedback ?? null,
       },
     });
 
-    // Status timeline up to the current status.
-    const flow = ["SUBMITTED", "ASSIGNED", "IN_PROGRESS", "RESOLVED"];
+    // Status timeline up to the current status. The tenant submits and,
+    // at the end, confirms the fix; the landlord does the steps between.
+    const flow = ["SUBMITTED", "ASSIGNED", "IN_PROGRESS", "WORK_DONE", "RESOLVED"];
     const upTo = flow.indexOf(s.status);
     for (let i = 0; i <= upTo; i++) {
+      const byTenant = i === 0 || flow[i] === "RESOLVED";
       await prisma.statusHistory.create({
         data: {
           requestId: req.id,
           fromStatus: i === 0 ? null : flow[i - 1],
           toStatus: flow[i],
-          changedById: i === 0 ? tenant.id : landlord.id,
+          note: flow[i] === "RESOLVED" ? `Tenant confirmed the fix and rated it ${s.rating}/5` : null,
+          changedById: byTenant ? tenant.id : landlord.id,
         },
       });
     }
@@ -123,7 +135,7 @@ async function main() {
     }
   }
 
-  console.log("Seeded: 1 landlord, 3 tenants, 1 property, 4 units, 4 requests");
+  console.log(`Seeded: 1 landlord, 3 tenants, 1 property, 4 units, ${samples.length} requests`);
 }
 
 main()

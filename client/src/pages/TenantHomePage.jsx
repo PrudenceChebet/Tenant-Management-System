@@ -3,7 +3,7 @@ import { Link, useLocation } from "react-router";
 import { useAuth } from "../lib/auth.jsx";
 import { useRequests } from "../lib/useRequests.js";
 import { discard, retry, useQueue } from "../lib/offlineQueue.js";
-import { categoryLabel, timeAgo } from "../lib/format.js";
+import { OPEN_STATUSES, categoryLabel, timeAgo } from "../lib/format.js";
 import RequestCard from "../components/RequestCard.jsx";
 import { Alert, EmptyState, Spinner, StatusChip } from "../components/ui.jsx";
 
@@ -25,8 +25,10 @@ export default function TenantHomePage() {
     return () => clearInterval(timer);
   }, [user.unit, refresh]);
 
-  const open = requests?.filter((r) => ["SUBMITTED", "ASSIGNED", "IN_PROGRESS"].includes(r.status)) ?? [];
-  const closed = requests?.filter((r) => !open.includes(r)) ?? [];
+  // Jobs the landlord says are done wait for the tenant to check them.
+  const toCheck = requests?.filter((r) => r.status === "WORK_DONE") ?? [];
+  const open = requests?.filter((r) => OPEN_STATUSES.includes(r.status) && r.status !== "WORK_DONE") ?? [];
+  const closed = requests?.filter((r) => !OPEN_STATUSES.includes(r.status)) ?? [];
 
   return (
     <div className="space-y-5">
@@ -83,7 +85,17 @@ export default function TenantHomePage() {
       {!requests && !error && <Spinner />}
       {!requests && error && <Alert>{error}</Alert>}
 
-      {requests && open.length === 0 && queued.length === 0 && (
+      {toCheck.length > 0 && (
+        <section className="space-y-2.5">
+          <h2 className="text-sm font-semibold tracking-wide text-teal-800 uppercase">Check the fix</h2>
+          <p className="text-sm text-muted">Your landlord says these are fixed. Open each one to confirm it and rate the job, or say it's not fixed.</p>
+          {toCheck.map((r) => (
+            <RequestCard key={r.id} request={r} />
+          ))}
+        </section>
+      )}
+
+      {requests && open.length === 0 && toCheck.length === 0 && queued.length === 0 && (
         <EmptyState title="No open requests">
           {user.unit ? "When something in your unit needs fixing, tap Report an issue." : null}
         </EmptyState>

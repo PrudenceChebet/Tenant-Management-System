@@ -9,15 +9,22 @@ const router = Router();
 router.use(requireAuth);
 
 const CATEGORIES = ["PLUMBING", "ELECTRICAL", "STRUCTURAL", "SECURITY", "APPLIANCE", "PEST", "OTHER"];
-const STATUSES = ["SUBMITTED", "ASSIGNED", "IN_PROGRESS", "RESOLVED", "CANCELLED"];
+const STATUSES = ["SUBMITTED", "ASSIGNED", "IN_PROGRESS", "WORK_DONE", "RESOLVED", "CANCELLED"];
 const PRIORITY_RANK = { HIGH: 0, MEDIUM: 1, LOW: 2 };
-const OPEN = new Set(["SUBMITTED", "ASSIGNED", "IN_PROGRESS"]);
+// Not finished yet: listed first. WORK_DONE counts, since the tenant
+// still has to confirm the fix.
+const OPEN = new Set(["SUBMITTED", "ASSIGNED", "IN_PROGRESS", "WORK_DONE"]);
+// Still being worked on: the landlord can change the priority.
+const ACTIVE = new Set(["SUBMITTED", "ASSIGNED", "IN_PROGRESS"]);
 
-// Which status can follow which. Anything else is rejected.
+// Which status the landlord can move a request to next. Anything else is
+// rejected. The landlord can never close a request: after WORK_DONE only
+// the tenant can move it on, with /confirm (fixed) or /reject (not fixed).
 const NEXT_STATUS = {
   SUBMITTED: ["ASSIGNED", "CANCELLED"],
   ASSIGNED: ["IN_PROGRESS", "CANCELLED"],
-  IN_PROGRESS: ["RESOLVED"],
+  IN_PROGRESS: ["WORK_DONE"],
+  WORK_DONE: [],
   RESOLVED: [],
   CANCELLED: [],
 };
@@ -173,7 +180,8 @@ const statusSchema = z.object({
 });
 
 // PATCH /api/requests/:id/status
-// Landlord moves the request along. A tenant may only cancel while it is SUBMITTED.
+// Landlord moves the request along, up to WORK_DONE. A tenant may only
+// cancel while it is SUBMITTED.
 router.patch("/:id/status", async (req, res) => {
   const id = idParam(req);
   const { status, note } = validate(statusSchema, req.body);
@@ -182,6 +190,9 @@ router.patch("/:id/status", async (req, res) => {
   if (req.user.role === "TENANT" && !(status === "CANCELLED" && current.status === "SUBMITTED")) {
     throw new HttpError(403, "Tenants can only cancel a request before the landlord picks it up");
   }
+  if (status === "RESOLVED") {
+    throw new HttpError(400, "Only the tenant can close a request, by confirming the fix. Mark it WORK_DONE instead.");
+  }
   if (!NEXT_STATUS[current.status].includes(status)) {
     throw new HttpError(400, `Can't move a request from ${current.status} to ${status}`);
   }
@@ -189,10 +200,87 @@ router.patch("/:id/status", async (req, res) => {
   const request = await prisma.$transaction(async (tx) => {
     const updated = await tx.maintenanceRequest.update({
       where: { id },
-      data: { status, resolvedAt: status === "RESOLVED" ? new Date() : undefined },
+      data: { status, workDoneAt: status === "WORK_DONE" ? new Date() : undefined },
     });
     await tx.statusHistory.create({
       data: { requestId: id, fromStatus: current.status, toStatus: status, note, changedById: req.user.id },
+    });
+    return updated;
+  });
+
+  res.json({ request });
+});
+
+// ---------- Tenant confirms or rejects the fix ----------
+
+// Loads the tenant's own request and checks the landlord has marked the
+// work done, so there is something to confirm.
+async function workDoneRequestFor(user, id) {
+  const current = await findRequestFor(user, id);
+  if (current.status !== "WORK_DONE") {
+    throw new HttpError(400, "You can only confirm or reject a fix after the landlord marks the work done");
+  }
+  return current;
+}
+
+const confirmSchema = z.object({
+  rating: z.coerce.number().int("Rating must be a whole number").min(1, "Rating must be 1 to 5").max(5, "Rating must be 1 to 5"),
+  feedback: z.string().trim().max(500).optional(),
+});
+
+// POST /api/requests/:id/confirm   { rating: 1-5, feedback? }
+// The tenant says the problem is fixed and rates the job. This is the only
+// way a request becomes RESOLVED.
+router.post("/:id/confirm", requireRole("TENANT"), async (req, res) => {
+  const id = idParam(req);
+  const { rating, feedback } = validate(confirmSchema, req.body);
+  await workDoneRequestFor(req.user, id);
+
+  const request = await prisma.$transaction(async (tx) => {
+    const updated = await tx.maintenanceRequest.update({
+      where: { id },
+      data: { status: "RESOLVED", resolvedAt: new Date(), rating, feedback: feedback || null },
+    });
+    await tx.statusHistory.create({
+      data: {
+        requestId: id,
+        fromStatus: "WORK_DONE",
+        toStatus: "RESOLVED",
+        note: `Tenant confirmed the fix and rated it ${rating}/5`,
+        changedById: req.user.id,
+      },
+    });
+    return updated;
+  });
+
+  res.json({ request });
+});
+
+const rejectSchema = z.object({
+  reason: z.string().trim().min(5, "Say briefly what is still wrong").max(200),
+});
+
+// POST /api/requests/:id/reject   { reason }
+// The tenant says the problem is not fixed. The request goes back to
+// IN_PROGRESS for the landlord, and the reason is kept on the timeline.
+router.post("/:id/reject", requireRole("TENANT"), async (req, res) => {
+  const id = idParam(req);
+  const { reason } = validate(rejectSchema, req.body);
+  await workDoneRequestFor(req.user, id);
+
+  const request = await prisma.$transaction(async (tx) => {
+    const updated = await tx.maintenanceRequest.update({
+      where: { id },
+      data: { status: "IN_PROGRESS", workDoneAt: null, reopenCount: { increment: 1 } },
+    });
+    await tx.statusHistory.create({
+      data: {
+        requestId: id,
+        fromStatus: "WORK_DONE",
+        toStatus: "IN_PROGRESS",
+        note: `Tenant says not fixed: ${reason}`,
+        changedById: req.user.id,
+      },
     });
     return updated;
   });
@@ -215,7 +303,7 @@ router.patch("/:id/priority", requireRole("LANDLORD"), async (req, res) => {
   const current = await findRequestFor(req.user, id);
 
   if (current.priority === priority) throw new HttpError(400, `Priority is already ${priority}`);
-  if (!OPEN.has(current.status)) throw new HttpError(400, "This request is already closed");
+  if (!ACTIVE.has(current.status)) throw new HttpError(400, "The work on this request is already finished");
 
   const request = await prisma.$transaction(async (tx) => {
     await tx.priorityOverride.create({

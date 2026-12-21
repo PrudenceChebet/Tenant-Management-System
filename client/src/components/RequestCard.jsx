@@ -23,7 +23,10 @@ export default function RequestCard({ request: r, showTenant = false }) {
         {r.photoCount ? ` · ${r.photoCount} photo${r.photoCount === 1 ? "" : "s"}` : ""}
       </p>
       <div className="mt-2.5 flex items-center justify-between gap-2">
-        <StatusChip status={r.status} />
+        <div className="flex items-center gap-2">
+          <StatusChip status={r.status} />
+          {r.rating != null && <span className="text-xs font-medium text-amber-700">{"★".repeat(r.rating)} {r.rating}/5</span>}
+        </div>
         <span className="text-xs text-muted">{timeAgo(r.reportedAt)}</span>
       </div>
     </Link>

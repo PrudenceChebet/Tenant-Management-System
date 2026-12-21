@@ -123,7 +123,7 @@ test("tenants only see their own requests", async () => {
 
 test("landlord list: open requests first, HIGH before MEDIUM before LOW", async () => {
   const { data } = await api("GET", "/api/requests", { token: landlord });
-  const open = new Set(["SUBMITTED", "ASSIGNED", "IN_PROGRESS"]);
+  const open = new Set(["SUBMITTED", "ASSIGNED", "IN_PROGRESS", "WORK_DONE"]);
   const rank = { HIGH: 0, MEDIUM: 1, LOW: 2 };
   for (let i = 1; i < data.requests.length; i++) {
     const a = data.requests[i - 1];
@@ -134,21 +134,88 @@ test("landlord list: open requests first, HIGH before MEDIUM before LOW", async 
   }
 });
 
-test("status: landlord moves it along, invalid jumps are blocked, timeline is kept", async () => {
+test("status: landlord moves it along to WORK_DONE, invalid jumps are blocked, timeline is kept", async () => {
   const { data } = await api("POST", "/api/requests", { token: faith, body: newRequest({ title: "Kitchen tap dripping", description: "The kitchen tap keeps dripping all night long" }) });
   const id = data.request.id;
 
-  assert.equal((await api("PATCH", `/api/requests/${id}/status`, { token: landlord, body: { status: "RESOLVED" } })).status, 400);
+  assert.equal((await api("PATCH", `/api/requests/${id}/status`, { token: landlord, body: { status: "IN_PROGRESS" } })).status, 400);
   assert.equal((await api("PATCH", `/api/requests/${id}/status`, { token: faith, body: { status: "ASSIGNED" } })).status, 403);
 
-  for (const status of ["ASSIGNED", "IN_PROGRESS", "RESOLVED"]) {
+  for (const status of ["ASSIGNED", "IN_PROGRESS", "WORK_DONE"]) {
     const r = await api("PATCH", `/api/requests/${id}/status`, { token: landlord, body: { status, note: `Moved to ${status}` } });
     assert.equal(r.status, 200);
   }
 
   const detail = await api("GET", `/api/requests/${id}`, { token: faith });
-  assert.deepEqual(detail.data.request.history.map((h) => h.toStatus), ["SUBMITTED", "ASSIGNED", "IN_PROGRESS", "RESOLVED"]);
-  assert.ok(detail.data.request.resolvedAt);
+  assert.deepEqual(detail.data.request.history.map((h) => h.toStatus), ["SUBMITTED", "ASSIGNED", "IN_PROGRESS", "WORK_DONE"]);
+  assert.equal(detail.data.request.status, "WORK_DONE");
+  assert.ok(detail.data.request.workDoneAt);
+  assert.equal(detail.data.request.resolvedAt, null);
+});
+
+// Puts a new request for faith through to WORK_DONE and returns its id.
+async function workDoneRequest(title) {
+  const { data } = await api("POST", "/api/requests", { token: faith, body: newRequest({ title, description: `${title}, please send someone to fix it` }) });
+  for (const status of ["ASSIGNED", "IN_PROGRESS", "WORK_DONE"]) {
+    await api("PATCH", `/api/requests/${data.request.id}/status`, { token: landlord, body: { status } });
+  }
+  return data.request.id;
+}
+
+test("landlord can never close a request", async () => {
+  const id = await workDoneRequest("Bathroom tap loose");
+  const r = await api("PATCH", `/api/requests/${id}/status`, { token: landlord, body: { status: "RESOLVED" } });
+  assert.equal(r.status, 400);
+  assert.match(r.data.error, /Only the tenant can close/);
+  assert.equal((await api("POST", `/api/requests/${id}/confirm`, { token: landlord, body: { rating: 5 } })).status, 403);
+});
+
+test("tenant confirms the fix with a rating, which closes the request", async () => {
+  const id = await workDoneRequest("Shower head blocked");
+
+  assert.equal((await api("POST", `/api/requests/${id}/confirm`, { token: faith, body: { rating: 6 } })).status, 400);
+  assert.equal((await api("POST", `/api/requests/${id}/confirm`, { token: faith, body: {} })).status, 400);
+  assert.equal((await api("POST", `/api/requests/${id}/confirm`, { token: brian, body: { rating: 5 } })).status, 404, "someone else's request");
+
+  const r = await api("POST", `/api/requests/${id}/confirm`, { token: faith, body: { rating: 4, feedback: "Works now, thanks" } });
+  assert.equal(r.status, 200);
+  assert.equal(r.data.request.status, "RESOLVED");
+  assert.equal(r.data.request.rating, 4);
+  assert.ok(r.data.request.resolvedAt);
+
+  // Can't confirm twice, or reject after confirming.
+  assert.equal((await api("POST", `/api/requests/${id}/confirm`, { token: faith, body: { rating: 5 } })).status, 400);
+  assert.equal((await api("POST", `/api/requests/${id}/reject`, { token: faith, body: { reason: "Changed my mind" } })).status, 400);
+
+  const detail = await api("GET", `/api/requests/${id}`, { token: faith });
+  const last = detail.data.request.history.at(-1);
+  assert.equal(last.toStatus, "RESOLVED");
+  assert.equal(last.changedBy.role, "TENANT");
+});
+
+test("tenant says not fixed: back to IN_PROGRESS, counted, reason on the timeline", async () => {
+  const id = await workDoneRequest("Sink drain slow");
+
+  assert.equal((await api("POST", `/api/requests/${id}/reject`, { token: faith, body: { reason: "no" } })).status, 400, "reason too short");
+
+  const r = await api("POST", `/api/requests/${id}/reject`, { token: faith, body: { reason: "Still drains very slowly" } });
+  assert.equal(r.status, 200);
+  assert.equal(r.data.request.status, "IN_PROGRESS");
+  assert.equal(r.data.request.reopenCount, 1);
+
+  const detail = await api("GET", `/api/requests/${id}`, { token: faith });
+  assert.match(detail.data.request.history.at(-1).note, /Still drains very slowly/);
+
+  // The landlord fixes it again and the tenant confirms.
+  assert.equal((await api("PATCH", `/api/requests/${id}/status`, { token: landlord, body: { status: "WORK_DONE" } })).status, 200);
+  const ok = await api("POST", `/api/requests/${id}/confirm`, { token: faith, body: { rating: 3 } });
+  assert.equal(ok.data.request.status, "RESOLVED");
+  assert.equal(ok.data.request.reopenCount, 1);
+});
+
+test("tenant can't confirm before the work is marked done", async () => {
+  const { data } = await api("POST", "/api/requests", { token: faith, body: newRequest({ title: "Light bulb out", description: "The corridor light bulb has blown" }) });
+  assert.equal((await api("POST", `/api/requests/${data.request.id}/confirm`, { token: faith, body: { rating: 5 } })).status, 400);
 });
 
 test("tenant can cancel only while SUBMITTED", async () => {

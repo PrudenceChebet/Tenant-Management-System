@@ -3,14 +3,15 @@ import { Link, useLocation, useParams } from "react-router";
 import { useAuth } from "../lib/auth.jsx";
 import { api } from "../lib/api.js";
 import {
+  ACTIVE_STATUSES,
   NEXT_STATUS,
   NEXT_STATUS_ACTION,
-  OPEN_STATUSES,
   PRIORITY,
   STATUS,
   categoryLabel,
   formatDate,
   prioritySourceText,
+  timeAgo,
 } from "../lib/format.js";
 import { Alert, PriorityChip, Spinner, StatusChip } from "../components/ui.jsx";
 import { compressImage, deletePhoto, uploadPhotos } from "../lib/photos.js";
@@ -88,13 +89,30 @@ export default function RequestDetailPage() {
           )}
           <dt className="text-muted">Reported</dt>
           <dd>{formatDate(r.reportedAt)}</dd>
+          {r.reopenCount > 0 && (
+            <>
+              <dt className="text-muted">Reopened</dt>
+              <dd>
+                {r.reopenCount} time{r.reopenCount === 1 ? "" : "s"} (tenant said not fixed)
+              </dd>
+            </>
+          )}
         </dl>
         <p className="rounded-xl bg-ground p-3 text-[15px] leading-relaxed whitespace-pre-wrap">{r.description}</p>
       </div>
 
-      <Photos request={r} canEdit={!isLandlord && OPEN_STATUSES.includes(r.status)} onChanged={load} />
+      {!isLandlord && r.status === "WORK_DONE" && <TenantCheck request={r} onChanged={load} />}
+      {isLandlord && r.status === "WORK_DONE" && (
+        <Alert kind="info">
+          You marked the work done {timeAgo(r.workDoneAt)}. The request closes once {r.tenant.name} confirms the fix. If they say it's
+          not fixed, it comes back to you as In progress.
+        </Alert>
+      )}
+      {r.rating != null && <RatingCard request={r} isLandlord={isLandlord} />}
 
-      <PriorityCard request={r} canOverride={isLandlord && OPEN_STATUSES.includes(r.status)} onChanged={load} />
+      <Photos request={r} canEdit={!isLandlord && ACTIVE_STATUSES.includes(r.status)} onChanged={load} />
+
+      <PriorityCard request={r} canOverride={isLandlord && ACTIVE_STATUSES.includes(r.status)} onChanged={load} />
 
       {isLandlord ? (
         <LandlordActions request={r} onChanged={load} />
@@ -298,6 +316,122 @@ function LandlordActions({ request: r, onChanged }) {
           </button>
         ))}
       </div>
+    </div>
+  );
+}
+
+// The tenant checks the landlord's work: confirm and rate it (this is the
+// only way a request closes), or say it's not fixed and why.
+function TenantCheck({ request: r, onChanged }) {
+  const [answer, setAnswer] = useState(null); // "fixed" | "not-fixed"
+  const [rating, setRating] = useState(0);
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function send(e) {
+    e.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      if (answer === "fixed") {
+        await api(`/requests/${r.id}/confirm`, { method: "POST", body: { rating, feedback: text.trim() || undefined } });
+      } else {
+        await api(`/requests/${r.id}/reject`, { method: "POST", body: { reason: text.trim() } });
+      }
+      await onChanged();
+    } catch (err) {
+      setError(err.message);
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="card space-y-3 border-teal-300 p-4">
+      <div>
+        <p className="font-semibold">Is it fixed?</p>
+        <p className="text-sm text-muted">Your landlord marked this work done {timeAgo(r.workDoneAt)}. Please check it and let them know.</p>
+      </div>
+      {error && <Alert>{error}</Alert>}
+
+      <div className="grid grid-cols-2 gap-2">
+        <button
+          type="button"
+          onClick={() => setAnswer("fixed")}
+          className={`btn border py-2.5 text-sm ${answer === "fixed" ? "border-emerald-600 bg-emerald-50 text-emerald-800" : "border-line bg-white"}`}
+        >
+          Yes, it's fixed
+        </button>
+        <button
+          type="button"
+          onClick={() => setAnswer("not-fixed")}
+          className={`btn border py-2.5 text-sm ${answer === "not-fixed" ? "border-red-600 bg-red-50 text-red-800" : "border-line bg-white"}`}
+        >
+          No, not fixed
+        </button>
+      </div>
+
+      {answer === "fixed" && (
+        <form onSubmit={send} className="space-y-3 border-t border-line pt-3">
+          <fieldset>
+            <legend className="mb-1.5 text-sm font-medium">How happy are you with the job?</legend>
+            <div className="flex gap-1">
+              {[1, 2, 3, 4, 5].map((n) => (
+                <label key={n} className="cursor-pointer">
+                  <input type="radio" name="rating" value={n} checked={rating === n} onChange={() => setRating(n)} className="sr-only" />
+                  <span className={`text-3xl leading-none ${n <= rating ? "text-amber-500" : "text-slate-300"}`} aria-label={`${n} out of 5`}>
+                    ★
+                  </span>
+                </label>
+              ))}
+            </div>
+          </fieldset>
+          <textarea
+            id="confirm-feedback"
+            className="input min-h-20"
+            placeholder="Anything to add? (optional)"
+            maxLength={500}
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+          />
+          <button className="btn btn-primary w-full" disabled={busy || rating === 0}>
+            {rating === 0 ? "Pick a rating first" : "Confirm and close request"}
+          </button>
+        </form>
+      )}
+
+      {answer === "not-fixed" && (
+        <form onSubmit={send} className="space-y-3 border-t border-line pt-3">
+          <label htmlFor="reject-reason" className="block text-sm font-medium">
+            What's still wrong?
+          </label>
+          <textarea
+            id="reject-reason"
+            className="input min-h-20"
+            placeholder="e.g. The tap still drips at night"
+            maxLength={200}
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+          />
+          <button className="btn btn-danger w-full" disabled={busy || text.trim().length < 5}>
+            Send back to landlord
+          </button>
+        </form>
+      )}
+    </div>
+  );
+}
+
+function RatingCard({ request: r, isLandlord }) {
+  return (
+    <div className="card p-4">
+      <p className="text-sm text-muted">{isLandlord ? "Tenant's rating" : "Your rating"}</p>
+      <p className="mt-1 text-lg font-semibold">
+        <span className="text-amber-500">{"★".repeat(r.rating)}</span>
+        <span className="text-slate-300">{"★".repeat(5 - r.rating)}</span> <span className="text-sm text-muted">{r.rating}/5</span>
+      </p>
+      {r.feedback && <p className="mt-2 rounded-xl bg-ground p-3 text-sm">{r.feedback}</p>}
+      {r.resolvedAt && <p className="mt-2 text-xs text-muted">Confirmed {formatDate(r.resolvedAt)}</p>}
     </div>
   );
 }

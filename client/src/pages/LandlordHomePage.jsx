@@ -1,12 +1,13 @@
 import { useState } from "react";
 import { useRequests } from "../lib/useRequests.js";
-import { OPEN_STATUSES, PRIORITY } from "../lib/format.js";
+import { ACTIVE_STATUSES, OPEN_STATUSES, PRIORITY } from "../lib/format.js";
 import RequestCard from "../components/RequestCard.jsx";
 import { Alert, EmptyState, Spinner } from "../components/ui.jsx";
 
 const FILTERS = [
   { key: "open", label: "Open", match: (r) => OPEN_STATUSES.includes(r.status) },
   { key: "new", label: "New", match: (r) => r.status === "SUBMITTED" },
+  { key: "waiting", label: "Awaiting tenant", match: (r) => r.status === "WORK_DONE" },
   { key: "closed", label: "Closed", match: (r) => !OPEN_STATUSES.includes(r.status) },
   { key: "all", label: "All", match: () => true },
 ];
@@ -19,7 +20,8 @@ export default function LandlordHomePage() {
 
   if (!requests) return error ? <Alert>{error}</Alert> : <Spinner />;
 
-  const open = requests.filter((r) => OPEN_STATUSES.includes(r.status));
+  // The counts are jobs still to do, so work waiting for the tenant is left out.
+  const open = requests.filter((r) => ACTIVE_STATUSES.includes(r.status));
   const counts = Object.fromEntries(Object.keys(PRIORITY).map((p) => [p, open.filter((r) => r.priority === p).length]));
   const shown = requests.filter(FILTERS.find((f) => f.key === filter).match);
 
