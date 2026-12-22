@@ -19,6 +19,7 @@ export const STATUS = {
   QUOTED: { label: "Quote sent", className: "bg-orange-50 text-orange-800 ring-1 ring-orange-300" },
   DISPUTED: { label: "Quote disputed", className: "bg-red-50 text-red-800 ring-1 ring-red-300" },
   WORK_DONE: { label: "Work done", className: "bg-teal-50 text-teal-800 ring-1 ring-teal-300" },
+  NOT_FIXED: { label: "Not fixed", className: "bg-red-50 text-red-800 ring-1 ring-red-300" },
   FIXED_BY_TENANT: { label: "Fixed by tenant", className: "bg-emerald-50 text-emerald-800" },
   DECLINED_BY_TENANT: { label: "Left as it is", className: "bg-slate-100 text-slate-600" },
   RESOLVED: { label: "Resolved", className: "bg-emerald-50 text-emerald-800" },
@@ -32,7 +33,7 @@ export const PRIORITY = {
 };
 
 // Not finished: the tenant still has to confirm a WORK_DONE request.
-export const OPEN_STATUSES = ["SUBMITTED", "ASSIGNED", "QUOTED", "DISPUTED", "IN_PROGRESS", "WORK_DONE"];
+export const OPEN_STATUSES = ["SUBMITTED", "ASSIGNED", "QUOTED", "DISPUTED", "IN_PROGRESS", "WORK_DONE", "NOT_FIXED"];
 // Still being worked on: photos and priority can change.
 export const ACTIVE_STATUSES = ["SUBMITTED", "ASSIGNED", "QUOTED", "DISPUTED", "IN_PROGRESS"];
 // Waiting for the tenant to answer: a quote, or a fix to check.
@@ -47,11 +48,15 @@ export const NEXT_STATUS = {
   DISPUTED: [],
   IN_PROGRESS: ["WORK_DONE"],
   WORK_DONE: [],
+  NOT_FIXED: [],
   RESOLVED: [],
   FIXED_BY_TENANT: [],
   DECLINED_BY_TENANT: [],
   CANCELLED: [],
 };
+
+export const ROLE_LABEL = { TENANT: "Tenant", LANDLORD: "Landlord", VERIFIER: "Verifier" };
+export const FOLLOW_UP_METHOD = { CALL: "Phone call", VISIT: "Visit", IN_APP: "In-app message" };
 
 // Money is whole Kenya shillings.
 export const kes = (n) => `KES ${Number(n).toLocaleString("en-KE")}`;

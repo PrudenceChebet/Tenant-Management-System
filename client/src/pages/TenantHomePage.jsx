@@ -32,6 +32,12 @@ export default function TenantHomePage() {
 
   return (
     <div className="space-y-5">
+      {user.unit?.moveOutStartedAt && (
+        <Alert kind="info">
+          Your landlord has started your move-out. Please answer any quotes or fixes waiting for you below, so your final statement can be
+          done.
+        </Alert>
+      )}
       <div className="flex items-end justify-between gap-3">
         <h1 className="text-2xl font-bold">My requests</h1>
         {user.unit && (

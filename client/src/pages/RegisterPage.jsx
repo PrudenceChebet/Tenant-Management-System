@@ -38,10 +38,11 @@ export default function RegisterPage() {
 
         <div>
           <span className="label">I am a</span>
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-3 gap-2">
             {[
               ["TENANT", "Tenant"],
               ["LANDLORD", "Landlord"],
+              ["VERIFIER", "Verifier"],
             ].map(([value, label]) => (
               <label
                 key={value}
@@ -70,6 +71,12 @@ export default function RegisterPage() {
         <button className="btn btn-primary w-full" disabled={busy}>
           {busy ? "Creating account…" : "Create account"}
         </button>
+        {form.role === "VERIFIER" && (
+          <p className="text-sm text-muted">
+            A verifier is the independent third party (a caretaker, agent or tenants' welfare officer) who follows up on repairs. After
+            you sign up, the landlord links you to their property using your email.
+          </p>
+        )}
         {form.role === "TENANT" && (
           <p className="text-sm text-muted">After signing up, ask your landlord to link your account to your unit.</p>
         )}

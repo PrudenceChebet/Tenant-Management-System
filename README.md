@@ -48,6 +48,7 @@ Open http://localhost:4000/api/health. You should see:
 | Role | Email |
 |---|---|
 | Landlord | landlord@tms.test |
+| Verifier (third party) | verifier@tms.test |
 | Tenant (A1) | brian@tms.test |
 | Tenant (A2) | faith@tms.test |
 | Tenant (B1) | kevin@tms.test |
@@ -151,7 +152,9 @@ The server prints which one it is using when it starts.
 
 ## Database design
 
-Tables: `User`, `Property`, `Unit`, `MaintenanceRequest`, `RequestPhoto`, `StatusHistory`, `PriorityOverride`. See `server/prisma/schema.prisma` for comments on each field.
+Tables: `User`, `Property`, `Unit`, `MaintenanceRequest`, `RequestPhoto`, `StatusHistory`, `PriorityOverride`, plus the draft 3 tables `Charge`, `FollowUp`, `ConditionNote`, `MoveOut`, `MoveOutCharge`, `PushSubscription` and `AppSetting`. See `server/prisma/schema.prisma` for comments on each field.
+
+`npm run db:setup` (and every start on Render) creates any missing table and upgrades an older database in place, keeping its data. The upgrades are listed in `server/prisma/setup-db.js`.
 
 Design decisions worth explaining in the report:
 
@@ -160,3 +163,14 @@ Design decisions worth explaining in the report:
 - **`reportedAt` vs `createdAt`.** `reportedAt` is when the tenant pressed submit, `createdAt` is when the server received it. The gap shows how long a request sat in the offline queue.
 - **`StatusHistory`** keeps every status change, which gives the tenant a timeline (objective 4).
 - **`PriorityOverride`** logs every landlord correction. These become labelled data for retraining the model.
+
+## Draft 3: accountability after the presentation
+
+Added after lecturer feedback at the presentation (December 2026):
+
+- **The landlord can't close a request.** The landlord marks the work done; only the tenant's confirmation (with a 1 to 5 rating) or the verifier's decision closes it.
+- **Verifier (third party).** A caretaker, agent or tenants' welfare officer signs up as a verifier and the landlord links them to a property. Their follow-up queue fills by itself with disputed quotes, jobs the tenant says aren't fixed, finished work the tenant hasn't answered for 3 days, ratings of 2 or lower, and overdue jobs (24 hours high, 3 days medium, 7 days low priority). They log calls and visits and make final decisions.
+- **Quotes and charges.** The landlord pays by default. If the tenant should pay all or part, the landlord quotes first; the tenant accepts, disputes, fixes it themselves (with a photo) or leaves it. High priority problems must be repaired by the landlord. Agreed charges come off the deposit or are added to next month's rent, and are only recorded once the fix is confirmed. Payment itself stays outside the app.
+- **Move-out.** Open quotes and disputes are settled first, the unit is inspected against its condition record, damage is charged to the deposit, and a final statement shows the refund due or the balance owed. The tenant's account is closed, not deleted.
+- **Summary page** with average rating, reopened and disputed jobs, time to fix by priority, and how often the AI priority was kept.
+- **Push notifications** (Web Push). The bell in the top bar turns them on for a device. The server makes its own VAPID keys and keeps them in the `AppSetting` table, so nothing needs configuring; to use your own, set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` and `VAPID_SUBJECT` (e.g. `mailto:you@example.com`). On an iPhone, notifications only work after adding the app to the Home Screen.

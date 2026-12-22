@@ -17,6 +17,33 @@ async function ownProperty(landlordId, id) {
   return property;
 }
 
+// PUT /api/properties/:id/verifier   { verifierEmail }  (null to remove)
+// Links the independent verifier who follows up on this property's jobs.
+// They must have created a verifier account in the app first.
+router.put("/properties/:id/verifier", landlordOnly, async (req, res) => {
+  const propertyId = Number(req.params.id);
+  if (!Number.isInteger(propertyId)) throw new HttpError(404, "Property not found");
+  await ownProperty(req.user.id, propertyId);
+  const { verifierEmail } = validate(
+    z.object({ verifierEmail: z.string().trim().toLowerCase().email("Enter a valid email").nullable() }),
+    req.body,
+  );
+  let verifierId = null;
+  if (verifierEmail) {
+    const verifier = await prisma.user.findUnique({ where: { email: verifierEmail } });
+    if (!verifier || verifier.role !== "VERIFIER") {
+      throw new HttpError(404, "No verifier account with that email. Ask them to sign up in the app as a verifier first.");
+    }
+    verifierId = verifier.id;
+  }
+  const property = await prisma.property.update({
+    where: { id: propertyId },
+    data: { verifierId },
+    include: { verifier: { select: { id: true, name: true, email: true, phone: true } } },
+  });
+  res.json({ property });
+});
+
 // GET /api/properties
 // Each unit also carries depositLeft: its deposit minus the repair charges
 // taken off it for the current tenant.
@@ -24,7 +51,10 @@ router.get("/properties", landlordOnly, async (req, res) => {
   const properties = await prisma.property.findMany({
     where: { landlordId: req.user.id },
     orderBy: { name: "asc" },
-    include: { units: { orderBy: { label: "asc" }, include: unitInclude } },
+    include: {
+      units: { orderBy: { label: "asc" }, include: unitInclude },
+      verifier: { select: { id: true, name: true, email: true, phone: true } },
+    },
   });
   const unitIds = properties.flatMap((p) => p.units.map((u) => u.id));
   const deductions = await prisma.charge.findMany({
@@ -97,10 +127,15 @@ router.put("/units/:id/tenant", landlordOnly, async (req, res) => {
   // A new tenant (or none) starts with their own deposit; the same tenant keeps theirs.
   const sameTenant = tenantId !== null && tenantId === unit.tenantId;
   const deposit = tenantId === null ? 0 : (depositAmount ?? (sameTenant ? unit.depositAmount : 0));
-  const updated = await prisma.unit.update({
-    where: { id: unit.id },
-    data: { tenantId, depositAmount: deposit },
-    include: unitInclude,
+  if (unit.moveOutStartedAt) throw new HttpError(400, "This tenant is moving out. Finish or cancel the move-out first.");
+  const updated = await prisma.$transaction(async (tx) => {
+    // A tenant who moved out before can rent again: open their account.
+    if (tenantId) await tx.user.update({ where: { id: tenantId }, data: { active: true } });
+    return tx.unit.update({
+      where: { id: unit.id },
+      data: { tenantId, depositAmount: deposit },
+      include: unitInclude,
+    });
   });
   res.json({ unit: updated });
 });

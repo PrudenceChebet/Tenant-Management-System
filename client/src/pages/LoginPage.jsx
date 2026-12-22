@@ -8,6 +8,7 @@ const DEMO = [
   { label: "Tenant (Brian, A1)", email: "brian@tms.test" },
   { label: "Tenant (Faith, A2)", email: "faith@tms.test" },
   { label: "Landlord (Grace)", email: "landlord@tms.test" },
+  { label: "Verifier (Peter)", email: "verifier@tms.test" },
 ];
 
 export default function LoginPage() {

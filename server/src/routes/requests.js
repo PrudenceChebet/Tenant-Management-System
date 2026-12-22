@@ -3,6 +3,7 @@ import { z } from "zod";
 import { prisma } from "../db.js";
 import { HttpError, validate } from "../lib/errors.js";
 import { requireAuth, requireRole } from "../middleware/auth.js";
+import { notify, requestPeople } from "../lib/push.js";
 import { decidePriority } from "../services/priority.js";
 
 const router = Router();
@@ -10,13 +11,13 @@ router.use(requireAuth);
 
 const CATEGORIES = ["PLUMBING", "ELECTRICAL", "STRUCTURAL", "SECURITY", "APPLIANCE", "PEST", "OTHER"];
 const STATUSES = [
-  "SUBMITTED", "ASSIGNED", "QUOTED", "DISPUTED", "IN_PROGRESS", "WORK_DONE",
+  "SUBMITTED", "ASSIGNED", "QUOTED", "DISPUTED", "IN_PROGRESS", "WORK_DONE", "NOT_FIXED",
   "RESOLVED", "FIXED_BY_TENANT", "DECLINED_BY_TENANT", "CANCELLED",
 ];
 const PRIORITY_RANK = { HIGH: 0, MEDIUM: 1, LOW: 2 };
 // Not finished yet: listed first. WORK_DONE counts, since the tenant
 // still has to confirm the fix.
-const OPEN = new Set(["SUBMITTED", "ASSIGNED", "QUOTED", "DISPUTED", "IN_PROGRESS", "WORK_DONE"]);
+const OPEN = new Set(["SUBMITTED", "ASSIGNED", "QUOTED", "DISPUTED", "IN_PROGRESS", "WORK_DONE", "NOT_FIXED"]);
 // Still being worked on: the landlord can change the priority.
 const ACTIVE = new Set(["SUBMITTED", "ASSIGNED", "QUOTED", "DISPUTED", "IN_PROGRESS"]);
 
@@ -32,6 +33,7 @@ const NEXT_STATUS = {
   DISPUTED: [],
   IN_PROGRESS: ["WORK_DONE"],
   WORK_DONE: [],
+  NOT_FIXED: ["IN_PROGRESS"], // only when the property has no verifier to decide
   RESOLVED: [],
   FIXED_BY_TENANT: [],
   DECLINED_BY_TENANT: [],
@@ -45,8 +47,39 @@ const METHOD_TEXT = { DEPOSIT: "from the deposit", NEXT_RENT: "added to next mon
 // Keeps a timeline note inside the 255 characters the column holds.
 const fit = (text) => (text.length > 255 ? `${text.slice(0, 252)}...` : text);
 
+// Tells the people on a request about a change, by push notification.
+// Fire-and-forget: it never slows down or fails the API call.
+function tell(requestId, who, body) {
+  requestPeople(requestId)
+    .then((p) => p && notify(who.map((role) => p[role]), { title: p.title, body, url: `/requests/${requestId}` }))
+    .catch(() => {});
+}
+
+// Records the tenant's agreed share as a charge (when a fix is confirmed,
+// by the tenant or by the verifier). Returns the timeline text for it.
+async function recordCharge(tx, current) {
+  if (current.payer === "LANDLORD" || !(current.tenantCharge > 0)) return "";
+  await tx.charge.create({
+    data: {
+      requestId: current.id,
+      tenantId: current.tenantId,
+      unitId: current.unitId,
+      amount: current.tenantCharge,
+      reason: current.chargeReason ?? "Repair",
+      method: current.chargeMethod,
+    },
+  });
+  return ` ${kes(current.tenantCharge)} charged, ${METHOD_TEXT[current.chargeMethod]}.`;
+}
+
 const listInclude = {
-  unit: { select: { id: true, label: true, property: { select: { id: true, name: true } } } },
+  unit: {
+    select: {
+      id: true,
+      label: true,
+      property: { select: { id: true, name: true, verifier: { select: { id: true, name: true, phone: true } } } },
+    },
+  },
   tenant: { select: { id: true, name: true, phone: true } },
   _count: { select: { photos: true } },
 };
@@ -59,8 +92,11 @@ async function findRequestFor(user, id) {
     include: { unit: { include: { property: true } } },
   });
   if (!request) throw new HttpError(404, "Request not found");
-  const allowed =
-    user.role === "TENANT" ? request.tenantId === user.id : request.unit.property.landlordId === user.id;
+  const allowed = {
+    TENANT: request.tenantId === user.id,
+    LANDLORD: request.unit.property.landlordId === user.id,
+    VERIFIER: request.unit.property.verifierId === user.id,
+  }[user.role];
   if (!allowed) throw new HttpError(404, "Request not found");
   return request;
 }
@@ -123,6 +159,7 @@ router.post("/", requireRole("TENANT"), async (req, res) => {
       });
       return created;
     });
+    tell(request.id, ["landlord"], `New ${request.priority.toLowerCase()} priority request from your tenant`);
     res.status(201).json({ request, duplicate: false });
   } catch (err) {
     // Two copies arrived at the same moment: the unique index caught it.
@@ -142,10 +179,11 @@ router.get("/", async (req, res) => {
   const status = req.query.status;
   if (status && !STATUSES.includes(status)) throw new HttpError(400, `status must be one of ${STATUSES.join(", ")}`);
 
-  const where =
-    req.user.role === "TENANT"
-      ? { tenantId: req.user.id }
-      : { unit: { property: { landlordId: req.user.id } } };
+  const where = {
+    TENANT: { tenantId: req.user.id },
+    LANDLORD: { unit: { property: { landlordId: req.user.id } } },
+    VERIFIER: { unit: { property: { verifierId: req.user.id } } },
+  }[req.user.role];
   if (status) where.status = status;
 
   const requests = await prisma.maintenanceRequest.findMany({ where, include: listInclude });
@@ -183,6 +221,7 @@ router.get("/:id", async (req, res) => {
         include: { changedBy: { select: { name: true } } },
       },
       charge: true,
+      followUps: { orderBy: { createdAt: "asc" }, include: { verifier: { select: { name: true } } } },
     },
   });
   const { _count, ...rest } = request;
@@ -229,6 +268,7 @@ router.patch("/:id/status", async (req, res) => {
   const id = idParam(req);
   const body = validate(statusSchema, req.body);
   const { status, note } = body;
+  if (req.user.role === "VERIFIER") throw new HttpError(403, "The verifier follows up on jobs but doesn't change their status directly");
   const current = await findRequestFor(req.user, id);
 
   if (req.user.role === "TENANT" && !(status === "CANCELLED" && current.status === "SUBMITTED")) {
@@ -239,6 +279,9 @@ router.patch("/:id/status", async (req, res) => {
   }
   if (!NEXT_STATUS[current.status].includes(status)) {
     throw new HttpError(400, `Can't move a request from ${current.status} to ${status}`);
+  }
+  if (current.status === "NOT_FIXED" && current.unit.property.verifierId) {
+    throw new HttpError(400, "The verifier decides what happens when the tenant says it's not fixed");
   }
 
   let data = { status };
@@ -257,6 +300,14 @@ router.patch("/:id/status", async (req, res) => {
     return updated;
   });
 
+  const STATUS_TEXT = {
+    ASSIGNED: "Your landlord has picked up this request",
+    IN_PROGRESS: "Work has started",
+    WORK_DONE: "The landlord says the work is done. Please check it and confirm.",
+    CANCELLED: "This request was cancelled",
+  };
+  if (req.user.role === "LANDLORD") tell(id, ["tenant"], [STATUS_TEXT[status], note].filter(Boolean).join(". "));
+  else tell(id, ["landlord"], "The tenant cancelled this request");
   res.json({ request });
 });
 
@@ -284,40 +335,27 @@ router.post("/:id/confirm", requireRole("TENANT"), async (req, res) => {
   const id = idParam(req);
   const { rating, feedback } = validate(confirmSchema, req.body);
   const current = await workDoneRequestFor(req.user, id);
-  // The tenant's share, agreed in the quote, is recorded once the fix is confirmed.
-  const charged = current.payer !== "LANDLORD" && current.tenantCharge > 0;
 
   const request = await prisma.$transaction(async (tx) => {
     const updated = await tx.maintenanceRequest.update({
       where: { id },
       data: { status: "RESOLVED", resolvedAt: new Date(), rating, feedback: feedback || null },
     });
-    if (charged) {
-      await tx.charge.create({
-        data: {
-          requestId: id,
-          tenantId: current.tenantId,
-          unitId: current.unitId,
-          amount: current.tenantCharge,
-          reason: current.chargeReason ?? "Repair",
-          method: current.chargeMethod,
-        },
-      });
-    }
+    // The tenant's share, agreed in the quote, is recorded once the fix is confirmed.
+    const chargeText = await recordCharge(tx, current);
     await tx.statusHistory.create({
       data: {
         requestId: id,
         fromStatus: "WORK_DONE",
         toStatus: "RESOLVED",
-        note: `Tenant confirmed the fix and rated it ${rating}/5.${
-          charged ? ` ${kes(current.tenantCharge)} charged, ${METHOD_TEXT[current.chargeMethod]}.` : ""
-        }`,
+        note: `Tenant confirmed the fix and rated it ${rating}/5.${chargeText}`,
         changedById: req.user.id,
       },
     });
     return updated;
   });
 
+  tell(id, rating <= 2 ? ["landlord", "verifier"] : ["landlord"], `The tenant confirmed the fix and rated it ${rating}/5`);
   res.json({ request });
 });
 
@@ -326,8 +364,8 @@ const rejectSchema = z.object({
 });
 
 // POST /api/requests/:id/reject   { reason }
-// The tenant says the problem is not fixed. The request goes back to
-// IN_PROGRESS for the landlord, and the reason is kept on the timeline.
+// The tenant says the problem is not fixed. The request goes to NOT_FIXED
+// and the verifier decides: send it back to the landlord, or close it.
 router.post("/:id/reject", requireRole("TENANT"), async (req, res) => {
   const id = idParam(req);
   const { reason } = validate(rejectSchema, req.body);
@@ -336,20 +374,21 @@ router.post("/:id/reject", requireRole("TENANT"), async (req, res) => {
   const request = await prisma.$transaction(async (tx) => {
     const updated = await tx.maintenanceRequest.update({
       where: { id },
-      data: { status: "IN_PROGRESS", workDoneAt: null, reopenCount: { increment: 1 } },
+      data: { status: "NOT_FIXED", reopenCount: { increment: 1 } },
     });
     await tx.statusHistory.create({
       data: {
         requestId: id,
         fromStatus: "WORK_DONE",
-        toStatus: "IN_PROGRESS",
-        note: `Tenant says not fixed: ${reason}`,
+        toStatus: "NOT_FIXED",
+        note: fit(`Tenant says not fixed: ${reason}`),
         changedById: req.user.id,
       },
     });
     return updated;
   });
 
+  tell(id, ["landlord", "verifier"], `The tenant says it's not fixed: ${reason}`);
   res.json({ request });
 });
 
@@ -393,6 +432,7 @@ router.post("/:id/quote", requireRole("LANDLORD"), async (req, res) => {
         quotedAt: new Date(),
         tenantCharge: null,
         chargeMethod: null,
+        quoteUpheld: false,
       },
     });
     await tx.statusHistory.create({
@@ -406,6 +446,7 @@ router.post("/:id/quote", requireRole("LANDLORD"), async (req, res) => {
     });
     return updated;
   });
+  tell(id, ["tenant"], `Your landlord sent a quote: you pay ${kes(tenantAmount)}. Please answer it.`);
   res.json({ request });
 });
 
@@ -433,6 +474,7 @@ router.post("/:id/landlord-pays", requireRole("LANDLORD"), async (req, res) => {
         chargeReason: null,
         tenantCharge: null,
         chargeMethod: null,
+        quoteUpheld: false,
       },
     });
     await tx.statusHistory.create({
@@ -446,6 +488,7 @@ router.post("/:id/landlord-pays", requireRole("LANDLORD"), async (req, res) => {
     });
     return updated;
   });
+  tell(id, ["tenant"], "Your landlord withdrew the quote and will pay for the repair");
   res.json({ request });
 });
 
@@ -459,8 +502,9 @@ const responseSchema = z.object({
 //   ACCEPT      the landlord goes ahead; the tenant pays up to the quoted share
 //   FIX_MYSELF  the tenant fixes it (needs a note and a photo added after the quote)
 //   LEAVE       the tenant leaves it as it is
-//   DISPUTE     the tenant disagrees (needs a reason); the landlord can send a
-//               new quote or pay for it
+//   DISPUTE     the tenant disagrees (needs a reason); the verifier decides,
+//               or the landlord sends a new quote or pays. Not allowed again
+//               once the verifier has upheld the quote.
 // High priority problems must be repaired properly, so for those only
 // ACCEPT and DISPUTE are allowed.
 router.post("/:id/quote-response", requireRole("TENANT"), async (req, res) => {
@@ -471,6 +515,9 @@ router.post("/:id/quote-response", requireRole("TENANT"), async (req, res) => {
 
   if (["FIX_MYSELF", "LEAVE"].includes(choice) && current.priority === "HIGH") {
     throw new HttpError(400, "This is a high priority problem, so the landlord has to repair it. Accept the quote or dispute it.");
+  }
+  if (choice === "DISPUTE" && current.quoteUpheld) {
+    throw new HttpError(400, "The verifier has already looked at this quote and upheld it. Accept it, fix it yourself, or leave it.");
   }
   if (["FIX_MYSELF", "DISPUTE"].includes(choice) && (!note || note.length < 5)) {
     throw new HttpError(400, choice === "DISPUTE" ? "Say why you disagree with the quote" : "Say briefly what you did to fix it");
@@ -500,8 +547,143 @@ router.post("/:id/quote-response", requireRole("TENANT"), async (req, res) => {
         changedById: req.user.id,
       },
     });
+    // A problem left as it is, or fixed by the tenant, goes on the unit's
+    // condition record, which is checked when the tenant moves out.
+    if (choice === "LEAVE" || choice === "FIX_MYSELF") {
+      await tx.conditionNote.create({
+        data: {
+          unitId: current.unitId,
+          tenantId: current.tenantId,
+          requestId: id,
+          note: fit(`${choice === "LEAVE" ? "Left unrepaired by the tenant" : "Fixed by the tenant"}: ${current.title}.${note ? ` ${note}` : ""}`),
+          createdById: req.user.id,
+        },
+      });
+    }
     return updated;
   });
+  const TELL = {
+    ACCEPT: [["landlord"], "The tenant accepted your quote. You can start the work."],
+    FIX_MYSELF: [["landlord"], "The tenant fixed it themselves. See their photo."],
+    LEAVE: [["landlord"], "The tenant chose to leave it as it is"],
+    DISPUTE: [["landlord", "verifier"], `The tenant disputes the quote: ${note}`],
+  }[choice];
+  tell(id, ...TELL);
+  res.json({ request });
+});
+
+// ---------- Verifier: follow-ups and decisions ----------
+
+const METHOD_WORD = { CALL: "call", VISIT: "visit", IN_APP: "in-app message" };
+const followUpSchema = z.object({
+  method: z.enum(["CALL", "VISIT", "IN_APP"], { message: "method must be CALL, VISIT or IN_APP" }),
+  notes: z.string().trim().min(5, "Write a short note of what you found").max(500),
+});
+
+// POST /api/requests/:id/follow-ups   { method, notes }
+// The verifier records a call, visit or message about a job, for example
+// after a low rating or when a job is overdue.
+router.post("/:id/follow-ups", requireRole("VERIFIER"), async (req, res) => {
+  const id = idParam(req);
+  const { method, notes } = validate(followUpSchema, req.body);
+  await findRequestFor(req.user, id);
+  const followUp = await prisma.followUp.create({ data: { requestId: id, verifierId: req.user.id, method, notes } });
+  tell(id, ["landlord"], `The verifier followed up (${METHOD_WORD[method]}): ${notes}`);
+  res.status(201).json({ followUp });
+});
+
+// What the verifier can decide, by status.
+const DECISIONS = {
+  DISPUTED: ["UPHOLD", "REDUCE", "WAIVE"], // a disputed quote
+  NOT_FIXED: ["SEND_BACK", "CLOSE"], // the tenant says the work didn't fix it
+  WORK_DONE: ["SEND_BACK", "CLOSE"], // the tenant hasn't answered; checked by call or visit
+};
+
+const decisionSchema = followUpSchema.extend({
+  decision: z.enum(["UPHOLD", "REDUCE", "WAIVE", "SEND_BACK", "CLOSE"]),
+  amount: money("New amount").min(1, "New amount must be more than 0").optional(), // for REDUCE
+});
+
+// POST /api/requests/:id/decision   { decision, method, notes, amount? }
+// The verifier settles a disagreement. Their decision is final in the app.
+//   On a disputed quote:   UPHOLD (the tenant must now accept, fix it or leave it),
+//                          REDUCE (to a lower tenant share), WAIVE (landlord pays)
+//   On NOT_FIXED or an unanswered WORK_DONE:
+//                          SEND_BACK (landlord works on it again),
+//                          CLOSE (it is fixed; any agreed charge is recorded)
+router.post("/:id/decision", requireRole("VERIFIER"), async (req, res) => {
+  const id = idParam(req);
+  const { decision, method, notes, amount } = validate(decisionSchema, req.body);
+  const current = await findRequestFor(req.user, id);
+  if (!DECISIONS[current.status]?.includes(decision)) {
+    throw new HttpError(400, `${decision} isn't a decision you can make while the request is ${current.status}`);
+  }
+  if (decision === "REDUCE" && !(amount < current.quoteTenantAmount)) {
+    throw new HttpError(400, `The new amount must be less than the ${kes(current.quoteTenantAmount)} in the quote`);
+  }
+
+  let data;
+  let text;
+  let tellText;
+  switch (decision) {
+    case "UPHOLD":
+      data = { status: "QUOTED", quoteUpheld: true };
+      text = "Verifier upheld the quote.";
+      tellText = "The verifier upheld the quote. Please accept it, fix it yourself, or leave it.";
+      break;
+    case "REDUCE":
+      data = {
+        status: "QUOTED",
+        quoteUpheld: true,
+        quoteTenantAmount: amount,
+        payer: amount < current.quoteAmount ? "SHARED" : current.payer,
+      };
+      text = `Verifier reduced the tenant's share to ${kes(amount)}.`;
+      tellText = `The verifier reduced your share to ${kes(amount)}. Please answer the quote.`;
+      break;
+    case "WAIVE":
+      data = {
+        status: "IN_PROGRESS",
+        payer: "LANDLORD",
+        quoteAmount: null,
+        quoteTenantAmount: null,
+        chargeReason: null,
+        tenantCharge: null,
+        chargeMethod: null,
+        quoteUpheld: false,
+      };
+      text = "Verifier waived the charge: the landlord pays for this repair.";
+      tellText = "The verifier decided the landlord pays for this repair";
+      break;
+    case "SEND_BACK":
+      data = { status: "IN_PROGRESS", workDoneAt: null };
+      text = "Verifier sent the job back to the landlord.";
+      tellText = "The verifier sent this job back for more work";
+      break;
+    case "CLOSE":
+      data = { status: "RESOLVED", resolvedAt: new Date() };
+      text = "Verifier checked and closed the request as fixed.";
+      tellText = "The verifier checked this job and closed it as fixed";
+      break;
+  }
+
+  const request = await prisma.$transaction(async (tx) => {
+    const updated = await tx.maintenanceRequest.update({ where: { id }, data });
+    const chargeText = decision === "CLOSE" ? await recordCharge(tx, current) : "";
+    await tx.followUp.create({ data: { requestId: id, verifierId: req.user.id, method, notes } });
+    await tx.statusHistory.create({
+      data: {
+        requestId: id,
+        fromStatus: current.status,
+        toStatus: data.status,
+        note: fit(`${text}${chargeText} (${METHOD_WORD[method]}) ${notes}`),
+        changedById: req.user.id,
+      },
+    });
+    return updated;
+  });
+
+  tell(id, ["tenant", "landlord"], tellText);
   res.json({ request });
 });
 

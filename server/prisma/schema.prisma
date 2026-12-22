@@ -15,6 +15,7 @@ datasource db {
 enum Role {
   TENANT
   LANDLORD
+  VERIFIER // independent third party (caretaker, agent, welfare officer)
 }
 
 enum Category {
@@ -62,6 +63,7 @@ enum RequestStatus {
   DISPUTED
   FIXED_BY_TENANT
   DECLINED_BY_TENANT
+  NOT_FIXED // the tenant says the work didn't fix it; the verifier decides
 }
 
 // Who pays for a repair. The landlord pays unless a quote says otherwise.
@@ -86,9 +88,14 @@ model User {
   phone        String?  @db.VarChar(20)
   passwordHash String
   role         Role
+  active       Boolean  @default(true) // false once a tenant has moved out
   createdAt    DateTime @default(now())
 
   properties    Property[]         @relation("LandlordProperties")
+  verifying     Property[]         @relation("PropertyVerifier")
+  followUps     FollowUp[]
+  pushSubscriptions PushSubscription[]
+  moveOuts      MoveOut[]
   unit          Unit?              @relation("UnitTenant")
   requests      MaintenanceRequest[] @relation("TenantRequests")
   statusChanges StatusHistory[]
@@ -101,12 +108,15 @@ model Property {
   name       String   @db.VarChar(100)
   location   String   @db.VarChar(150)
   landlordId Int
+  verifierId Int?     // the third party who follows up on this property's jobs
   createdAt  DateTime @default(now())
 
   landlord User   @relation("LandlordProperties", fields: [landlordId], references: [id])
+  verifier User?  @relation("PropertyVerifier", fields: [verifierId], references: [id])
   units    Unit[]
 
   @@index([landlordId])
+  @@index([verifierId])
 }
 
 model Unit {
@@ -115,11 +125,14 @@ model Unit {
   propertyId Int
   tenantId   Int?    @unique // one tenant per unit, null when vacant
   depositAmount Int  @default(0) // deposit held for the current tenant, in KES
+  moveOutStartedAt DateTime? // set while the current tenant is moving out
 
   property Property             @relation(fields: [propertyId], references: [id], onDelete: Cascade)
   tenant   User?                @relation("UnitTenant", fields: [tenantId], references: [id])
   requests MaintenanceRequest[]
   charges  Charge[]
+  conditionNotes ConditionNote[]
+  moveOuts MoveOut[]
 
   @@unique([propertyId, label])
 }
@@ -162,6 +175,7 @@ model MaintenanceRequest {
   finalCost         Int?          // actual cost, entered at work done
   tenantCharge      Int?          // what the tenant actually pays (never above the quote)
   chargeMethod      ChargeMethod?
+  quoteUpheld       Boolean       @default(false) // the verifier upheld the quote, so it can't be disputed again
 
   tenant    User               @relation("TenantRequests", fields: [tenantId], references: [id])
   unit      Unit               @relation(fields: [unitId], references: [id])
@@ -169,6 +183,7 @@ model MaintenanceRequest {
   history   StatusHistory[]
   overrides PriorityOverride[]
   charge    Charge?
+  followUps FollowUp[]
 
   @@index([unitId, status])
   @@index([tenantId])
@@ -236,4 +251,96 @@ model Charge {
   unit    Unit               @relation(fields: [unitId], references: [id])
 
   @@index([tenantId])
+}
+
+// A verifier's follow-up on a job: a call, a visit or an in-app message.
+model FollowUp {
+  id         Int            @id @default(autoincrement())
+  requestId  Int
+  verifierId Int
+  method     FollowUpMethod
+  notes      String         @db.VarChar(500)
+  createdAt  DateTime       @default(now())
+
+  request  MaintenanceRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  verifier User               @relation(fields: [verifierId], references: [id])
+
+  @@index([requestId])
+}
+
+enum FollowUpMethod {
+  CALL
+  VISIT
+  IN_APP
+}
+
+// The unit's condition record: problems a tenant chose to leave, fixes they
+// did themselves, and notes from the landlord or verifier. Checked at move-out.
+model ConditionNote {
+  id          Int      @id @default(autoincrement())
+  unitId      Int
+  tenantId    Int?     // the tenant living there when it was noted
+  requestId   Int?
+  note        String   @db.VarChar(500)
+  createdById Int
+  createdAt   DateTime @default(now())
+
+  unit Unit @relation(fields: [unitId], references: [id], onDelete: Cascade)
+
+  @@index([unitId])
+}
+
+// A tenant moving out. While completedAt is null the move-out is in
+// progress; once completed it holds the final statement.
+model MoveOut {
+  id              Int       @id @default(autoincrement())
+  unitId          Int
+  tenantId        Int
+  startedAt       DateTime  @default(now())
+  completedAt     DateTime?
+  inspectionNotes String?   @db.VarChar(1000)
+  deposit         Int       @default(0) // KES held
+  fromDeposit     Int       @default(0) // repair charges taken off the deposit
+  inspectionCharges Int     @default(0) // damage found at the inspection
+  addedToRent     Int       @default(0) // repair charges collected with rent (for information)
+  balance         Int       @default(0) // deposit left: positive = refund due, negative = tenant owes
+
+  unit    Unit            @relation(fields: [unitId], references: [id], onDelete: Cascade)
+  tenant  User            @relation(fields: [tenantId], references: [id])
+  charges MoveOutCharge[]
+
+  @@index([unitId])
+}
+
+// Damage found at the move-out inspection, taken off the deposit.
+model MoveOutCharge {
+  id        Int      @id @default(autoincrement())
+  moveOutId Int
+  amount    Int      // KES
+  reason    String   @db.VarChar(200)
+  createdAt DateTime @default(now())
+
+  moveOut MoveOut @relation(fields: [moveOutId], references: [id], onDelete: Cascade)
+
+  @@index([moveOutId])
+}
+
+// A phone or browser that wants push notifications.
+model PushSubscription {
+  id        Int      @id @default(autoincrement())
+  userId    Int
+  endpoint  String   @unique @db.VarChar(500)
+  p256dh    String   @db.VarChar(200)
+  auth      String   @db.VarChar(100)
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// Small settings the server creates for itself, e.g. its push keys.
+model AppSetting {
+  key   String @id @db.VarChar(50)
+  value String @db.Text
 }

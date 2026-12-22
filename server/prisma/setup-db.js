@@ -27,11 +27,11 @@ async function tablesExist() {
 // The newest value is checked for, so a database from any earlier step
 // gets every value it is missing.
 const STATUS_ENUM =
-  "ENUM('SUBMITTED', 'ASSIGNED', 'IN_PROGRESS', 'RESOLVED', 'CANCELLED', 'WORK_DONE', 'QUOTED', 'DISPUTED', 'FIXED_BY_TENANT', 'DECLINED_BY_TENANT')";
-const NEWEST_STATUS = "DECLINED_BY_TENANT";
+  "ENUM('SUBMITTED', 'ASSIGNED', 'IN_PROGRESS', 'RESOLVED', 'CANCELLED', 'WORK_DONE', 'QUOTED', 'DISPUTED', 'FIXED_BY_TENANT', 'DECLINED_BY_TENANT', 'NOT_FIXED')";
+const NEWEST_STATUS = "NOT_FIXED";
 
 const UPGRADES = [
-  // Request statuses (draft 3, steps 1 and 2).
+  // Request statuses (draft 3).
   { table: "MaintenanceRequest", column: "status", needs: NEWEST_STATUS, sql: `MODIFY COLUMN \`status\` ${STATUS_ENUM} NOT NULL DEFAULT 'SUBMITTED'` },
   { table: "StatusHistory", column: "fromStatus", needs: NEWEST_STATUS, sql: `MODIFY COLUMN \`fromStatus\` ${STATUS_ENUM} NULL` },
   { table: "StatusHistory", column: "toStatus", needs: NEWEST_STATUS, sql: `MODIFY COLUMN \`toStatus\` ${STATUS_ENUM} NOT NULL` },
@@ -53,6 +53,14 @@ const UPGRADES = [
   { table: "MaintenanceRequest", column: "finalCost", sql: "ADD COLUMN `finalCost` INT NULL" },
   { table: "MaintenanceRequest", column: "tenantCharge", sql: "ADD COLUMN `tenantCharge` INT NULL" },
   { table: "MaintenanceRequest", column: "chargeMethod", sql: "ADD COLUMN `chargeMethod` ENUM('DEPOSIT', 'NEXT_RENT') NULL" },
+
+  // Draft 3, steps 3 and 4: the verifier, and move-out. (New tables such
+  // as FollowUp and MoveOut come from init.sql.)
+  { table: "User", column: "role", needs: "VERIFIER", sql: "MODIFY COLUMN `role` ENUM('TENANT', 'LANDLORD', 'VERIFIER') NOT NULL" },
+  { table: "User", column: "active", sql: "ADD COLUMN `active` BOOLEAN NOT NULL DEFAULT TRUE" },
+  { table: "Property", column: "verifierId", sql: "ADD COLUMN `verifierId` INT NULL" },
+  { table: "Unit", column: "moveOutStartedAt", sql: "ADD COLUMN `moveOutStartedAt` DATETIME(3) NULL" },
+  { table: "MaintenanceRequest", column: "quoteUpheld", sql: "ADD COLUMN `quoteUpheld` BOOLEAN NOT NULL DEFAULT FALSE" },
 ];
 
 // The column's type as the database reports it, or null if it doesn't exist.
@@ -98,8 +106,31 @@ async function main() {
     await import("./seed.js"); // seed.js runs by itself and disconnects when done
   } else {
     console.log(`Database has ${users} users, leaving data as it is.`);
+    await addDemoVerifier();
     await prisma.$disconnect();
   }
+}
+
+// A database seeded before the verifier existed gets the demo verifier
+// (verifier@tms.test, password Password123), linked to the demo landlord's
+// first property. Only when the demo landlord is there and the demo
+// verifier isn't, so real data is never touched.
+async function addDemoVerifier() {
+  const landlord = await prisma.user.findUnique({ where: { email: "landlord@tms.test" } });
+  if (!landlord || (await prisma.user.findUnique({ where: { email: "verifier@tms.test" } }))) return;
+  const { default: bcrypt } = await import("bcrypt");
+  const verifier = await prisma.user.create({
+    data: {
+      name: "Peter Kamau",
+      email: "verifier@tms.test",
+      phone: "0712000005",
+      role: "VERIFIER",
+      passwordHash: await bcrypt.hash("Password123", 10),
+    },
+  });
+  const property = await prisma.property.findFirst({ where: { landlordId: landlord.id, verifierId: null }, orderBy: { id: "asc" } });
+  if (property) await prisma.property.update({ where: { id: property.id }, data: { verifierId: verifier.id } });
+  console.log(`Added the demo verifier${property ? ` to ${property.name}` : ""}.`);
 }
 
 main().catch(async (err) => {

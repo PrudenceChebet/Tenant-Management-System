@@ -30,6 +30,8 @@ export default defineConfig({
         ],
       },
       workbox: {
+        // Push notifications: public/push-sw.js shows them and handles taps.
+        importScripts: ["push-sw.js"],
         // Opening any page while offline loads the app shell from the cache.
         navigateFallback: "/index.html",
         navigateFallbackDenylist: [/^\/api\//, /^\/uploads\//],

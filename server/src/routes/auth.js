@@ -15,7 +15,9 @@ const registerSchema = z.object({
   email: z.string().trim().toLowerCase().email("Enter a valid email"),
   phone: z.string().trim().max(20).optional(),
   password: z.string().min(8, "Password must be at least 8 characters"),
-  role: z.enum(["TENANT", "LANDLORD"]),
+  // VERIFIER: the independent third party (caretaker, agent or welfare
+  // officer) a landlord links to a property to follow up on jobs.
+  role: z.enum(["TENANT", "LANDLORD", "VERIFIER"]),
 });
 
 // POST /api/auth/register
@@ -53,6 +55,9 @@ router.post("/login", async (req, res) => {
   if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
     throw new HttpError(401, "Wrong email or password");
   }
+  if (!user.active) {
+    throw new HttpError(403, "This account was closed when you moved out. Ask your landlord if you need it opened again.");
+  }
 
   res.json({ token: signToken(user), user: publicUser(user) });
 });
@@ -68,7 +73,12 @@ router.get("/me", requireAuth, async (req, res) => {
   res.json({
     ...publicUser(user),
     unit: user.unit
-      ? { id: user.unit.id, label: user.unit.label, property: { id: user.unit.property.id, name: user.unit.property.name } }
+      ? {
+          id: user.unit.id,
+          label: user.unit.label,
+          moveOutStartedAt: user.unit.moveOutStartedAt,
+          property: { id: user.unit.property.id, name: user.unit.property.name },
+        }
       : null,
   });
 });

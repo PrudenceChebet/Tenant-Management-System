@@ -4,6 +4,7 @@ import { useAuth } from "../lib/auth.jsx";
 import { api, errorText } from "../lib/api.js";
 import {
   ACTIVE_STATUSES,
+  FOLLOW_UP_METHOD,
   METHOD_LABEL,
   NEXT_STATUS,
   NEXT_STATUS_ACTION,
@@ -46,6 +47,8 @@ export default function RequestDetailPage() {
   if (!request) return error ? <Alert>{error}</Alert> : <Spinner />;
 
   const isLandlord = user.role === "LANDLORD";
+  const isTenant = user.role === "TENANT";
+  const isVerifier = user.role === "VERIFIER";
   const r = request;
 
   return (
@@ -74,7 +77,7 @@ export default function RequestDetailPage() {
           <dd>
             {r.unit.property.name}, {r.unit.label}
           </dd>
-          {isLandlord && (
+          {!isTenant && (
             <>
               <dt className="text-muted">Tenant</dt>
               <dd>
@@ -104,37 +107,49 @@ export default function RequestDetailPage() {
         <p className="rounded-xl bg-ground p-3 text-[15px] leading-relaxed whitespace-pre-wrap">{r.description}</p>
       </div>
 
-      {!isLandlord && r.status === "QUOTED" && <QuoteAnswer request={r} onChanged={load} />}
-      {!isLandlord && r.status === "DISPUTED" && (
-        <Alert kind="info">You disputed this quote. Your landlord will send a new quote or agree to pay for the repair.</Alert>
+      {isTenant && r.status === "QUOTED" && <QuoteAnswer request={r} onChanged={load} />}
+      {isTenant && r.status === "DISPUTED" && (
+        <Alert kind="info">
+          You disputed this quote. {r.unit.property.verifier ? "The verifier will look at it and decide, or your landlord" : "Your landlord"} will send a new
+          quote or agree to pay for the repair.
+        </Alert>
+      )}
+      {r.status === "NOT_FIXED" && !isVerifier && (
+        <Alert kind="info">
+          {isTenant ? "You said it's not fixed." : "The tenant says it's not fixed."}{" "}
+          {r.unit.property.verifier
+            ? `The verifier, ${r.unit.property.verifier.name}, will check and decide whether it goes back to the landlord or is closed.`
+            : isTenant
+              ? "Your landlord will look at it again."
+              : "Start the work again below."}
+        </Alert>
       )}
       {r.status === "FIXED_BY_TENANT" && (
-        <Alert kind="success">{isLandlord ? "The tenant" : "You"} fixed this after the quote. See the photos and the note in Progress below.</Alert>
+        <Alert kind="success">{!isTenant ? "The tenant" : "You"} fixed this after the quote. See the photos and the note in Progress below.</Alert>
       )}
       {r.status === "DECLINED_BY_TENANT" && (
         <Alert kind="info">
-          {isLandlord ? "The tenant" : "You"} chose to leave this as it is after the quote, so the problem is still in the unit and stays on record.
+          {!isTenant ? "The tenant" : "You"} chose to leave this as it is after the quote, so the problem is still in the unit and stays on record.
         </Alert>
       )}
-      {!isLandlord && r.status === "WORK_DONE" && <TenantCheck request={r} onChanged={load} />}
-      {isLandlord && r.status === "WORK_DONE" && (
+      {isTenant && r.status === "WORK_DONE" && <TenantCheck request={r} onChanged={load} />}
+      {!isTenant && r.status === "WORK_DONE" && (
         <Alert kind="info">
-          You marked the work done {timeAgo(r.workDoneAt)}. The request closes once {r.tenant.name} confirms the fix. If they say it's
-          not fixed, it comes back to you as In progress.
+          {isLandlord ? "You" : "The landlord"} marked the work done {timeAgo(r.workDoneAt)}. The request closes once {r.tenant.name} confirms
+          the fix. If they say it's not fixed, {r.unit.property.verifier ? "the verifier decides what happens next" : "it comes back to you"}.
         </Alert>
       )}
-      {r.rating != null && <RatingCard request={r} isLandlord={isLandlord} />}
-      {(r.payer !== "LANDLORD" || r.finalCost != null || r.charge) && <CostCard request={r} isLandlord={isLandlord} />}
+      {isVerifier && <VerifierPanel request={r} onChanged={load} />}
+      {r.rating != null && <RatingCard request={r} isLandlord={!isTenant} />}
+      {(r.payer !== "LANDLORD" || r.finalCost != null || r.charge) && <CostCard request={r} isLandlord={!isTenant} />}
+      {r.followUps?.length > 0 && <FollowUps request={r} />}
 
-      <Photos request={r} canEdit={!isLandlord && ACTIVE_STATUSES.includes(r.status)} onChanged={load} />
+      <Photos request={r} canEdit={isTenant && ACTIVE_STATUSES.includes(r.status)} onChanged={load} />
 
       <PriorityCard request={r} canOverride={isLandlord && ACTIVE_STATUSES.includes(r.status)} onChanged={load} />
 
-      {isLandlord ? (
-        <LandlordActions request={r} onChanged={load} />
-      ) : (
-        r.status === "SUBMITTED" && <TenantCancel request={r} onChanged={load} />
-      )}
+      {isLandlord && <LandlordActions request={r} onChanged={load} />}
+      {isTenant && r.status === "SUBMITTED" && <TenantCancel request={r} onChanged={load} />}
 
       <Timeline request={r} />
     </div>
@@ -541,7 +556,7 @@ function QuoteAnswer({ request: r, onChanged }) {
 
   const options = [
     ["ACCEPT", "Accept the quote"],
-    ["DISPUTE", "I don't agree"],
+    ...(r.quoteUpheld ? [] : [["DISPUTE", "I don't agree"]]),
     ...(high ? [] : [["FIX_MYSELF", "I'll fix it myself"], ["LEAVE", "Leave it as it is"]]),
   ];
   const form = {
@@ -576,6 +591,7 @@ function QuoteAnswer({ request: r, onChanged }) {
         <dt className="text-muted">Reason</dt>
         <dd>{r.chargeReason}</dd>
       </dl>
+      {r.quoteUpheld && <p className="text-sm text-muted">The verifier has already looked at this quote, so it can't be disputed again.</p>}
       {high && <p className="text-xs text-muted">This is a high priority problem, so it has to be repaired by your landlord.</p>}
       {error && <Alert>{error}</Alert>}
 
@@ -618,6 +634,150 @@ function QuoteAnswer({ request: r, onChanged }) {
           </button>
         </form>
       )}
+    </div>
+  );
+}
+
+// The verifier's controls: settle a disagreement, or log a follow-up.
+const DECISION_OPTIONS = {
+  DISPUTED: [
+    ["UPHOLD", "The quote stands"],
+    ["REDUCE", "Lower the tenant's share"],
+    ["WAIVE", "Landlord pays"],
+  ],
+  NOT_FIXED: [
+    ["SEND_BACK", "Send back to landlord"],
+    ["CLOSE", "It's fixed, close it"],
+  ],
+  WORK_DONE: [
+    ["SEND_BACK", "Not fixed, send back"],
+    ["CLOSE", "Tenant says it's fixed"],
+  ],
+};
+
+function VerifierPanel({ request: r, onChanged }) {
+  const options = DECISION_OPTIONS[r.status] ?? [];
+  const [decision, setDecision] = useState(null); // null: just a follow-up
+  const [method, setMethod] = useState("CALL");
+  const [notes, setNotes] = useState("");
+  const [amount, setAmount] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [saved, setSaved] = useState("");
+  const reason = ["DISPUTED", "NOT_FIXED"].includes(r.status) ? [...r.history].reverse().find((h) => h.toStatus === r.status)?.note : null;
+
+  async function send(e) {
+    e.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      if (decision) {
+        const body = { decision, method, notes: notes.trim() };
+        if (decision === "REDUCE") body.amount = Number(amount);
+        await api(`/requests/${r.id}/decision`, { method: "POST", body });
+        setSaved("Decision saved. The tenant and landlord have been told.");
+      } else {
+        await api(`/requests/${r.id}/follow-ups`, { method: "POST", body: { method, notes: notes.trim() } });
+        setSaved("Follow-up saved.");
+      }
+      setNotes("");
+      setDecision(null);
+      await onChanged();
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form onSubmit={send} className="card space-y-3 border-sky-300 p-4">
+      <div>
+        <p className="font-semibold">{options.length ? "Your decision" : "Log a follow-up"}</p>
+        <p className="text-sm text-muted">
+          {options.length
+            ? "Check with the tenant and landlord, then decide. Your decision is final in the app."
+            : "Record a call, visit or message about this job."}
+        </p>
+      </div>
+      {reason && <p className="rounded-xl bg-red-50 p-3 text-sm text-red-900">{reason}</p>}
+      {r.status === "DISPUTED" && (
+        <p className="text-sm">
+          Quote: {kes(r.quoteAmount)}, tenant pays <strong>{kes(r.quoteTenantAmount)}</strong>. Reason: {r.chargeReason}
+        </p>
+      )}
+      {saved && <Alert kind="success">{saved}</Alert>}
+      {error && <Alert>{error}</Alert>}
+
+      {options.length > 0 && (
+        <div className="grid grid-cols-2 gap-2">
+          {[...options, [null, "Just log a follow-up"]].map(([key, label]) => (
+            <button
+              key={label}
+              type="button"
+              onClick={() => setDecision(key)}
+              className={`btn border py-2.5 text-sm ${decision === key ? "border-brand-600 bg-brand-50 text-brand-800" : "border-line bg-white"}`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {decision === "REDUCE" && (
+        <label className="block text-sm">
+          <span className="font-medium">New tenant share (KES), less than {kes(r.quoteTenantAmount)}</span>
+          <input id="reduce-amount" className="input mt-1 py-2" type="number" min="1" step="1" inputMode="numeric" required value={amount} onChange={(e) => setAmount(e.target.value)} />
+        </label>
+      )}
+
+      <fieldset className="flex flex-wrap gap-3 text-sm">
+        <legend className="mb-1 font-medium">How did you check?</legend>
+        {Object.entries(FOLLOW_UP_METHOD).map(([key, label]) => (
+          <label key={key} className="flex items-center gap-1.5">
+            <input type="radio" name="follow-up-method" value={key} checked={method === key} onChange={() => setMethod(key)} />
+            {label}
+          </label>
+        ))}
+      </fieldset>
+      <textarea
+        id="follow-up-notes"
+        className="input min-h-20"
+        placeholder="What did you find? e.g. Visited, the tap still drips"
+        maxLength={500}
+        value={notes}
+        onChange={(e) => setNotes(e.target.value)}
+      />
+      {r.tenant.phone && (
+        <p className="text-sm">
+          Tenant:{" "}
+          <a href={`tel:${r.tenant.phone}`} className="font-medium text-brand-700">
+            {r.tenant.name}, {r.tenant.phone}
+          </a>
+        </p>
+      )}
+      <button className="btn btn-primary w-full" disabled={busy || notes.trim().length < 5}>
+        {decision ? "Save decision" : "Save follow-up"}
+      </button>
+    </form>
+  );
+}
+
+// The verifier's calls, visits and messages about this job.
+function FollowUps({ request: r }) {
+  return (
+    <div className="card space-y-2 p-4">
+      <p className="font-semibold">Verifier follow-ups</p>
+      <ul className="space-y-2">
+        {r.followUps.map((f) => (
+          <li key={f.id} className="rounded-xl bg-ground p-3 text-sm">
+            {f.notes}
+            <span className="mt-1 block text-xs text-muted">
+              {FOLLOW_UP_METHOD[f.method]} · {f.verifier.name} · {formatDate(f.createdAt)}
+            </span>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

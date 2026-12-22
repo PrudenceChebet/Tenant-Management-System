@@ -123,7 +123,7 @@ test("tenants only see their own requests", async () => {
 
 test("landlord list: open requests first, HIGH before MEDIUM before LOW", async () => {
   const { data } = await api("GET", "/api/requests", { token: landlord });
-  const open = new Set(["SUBMITTED", "ASSIGNED", "QUOTED", "DISPUTED", "IN_PROGRESS", "WORK_DONE"]);
+  const open = new Set(["SUBMITTED", "ASSIGNED", "QUOTED", "DISPUTED", "IN_PROGRESS", "WORK_DONE", "NOT_FIXED"]);
   const rank = { HIGH: 0, MEDIUM: 1, LOW: 2 };
   for (let i = 1; i < data.requests.length; i++) {
     const a = data.requests[i - 1];
@@ -193,20 +193,26 @@ test("tenant confirms the fix with a rating, which closes the request", async ()
   assert.equal(last.changedBy.role, "TENANT");
 });
 
-test("tenant says not fixed: back to IN_PROGRESS, counted, reason on the timeline", async () => {
+test("tenant says not fixed: goes to the verifier, counted, reason on the timeline", async () => {
   const id = await workDoneRequest("Sink drain slow");
 
   assert.equal((await api("POST", `/api/requests/${id}/reject`, { token: faith, body: { reason: "no" } })).status, 400, "reason too short");
 
   const r = await api("POST", `/api/requests/${id}/reject`, { token: faith, body: { reason: "Still drains very slowly" } });
   assert.equal(r.status, 200);
-  assert.equal(r.data.request.status, "IN_PROGRESS");
+  assert.equal(r.data.request.status, "NOT_FIXED");
   assert.equal(r.data.request.reopenCount, 1);
 
   const detail = await api("GET", `/api/requests/${id}`, { token: faith });
   assert.match(detail.data.request.history.at(-1).note, /Still drains very slowly/);
 
-  // The landlord fixes it again and the tenant confirms.
+  // The verifier sends it back, the landlord fixes it again and the tenant confirms.
+  const verifier = await login("verifier@tms.test");
+  const back = await api("POST", `/api/requests/${id}/decision`, {
+    token: verifier,
+    body: { decision: "SEND_BACK", method: "VISIT", notes: "Visited, the drain is still slow" },
+  });
+  assert.equal(back.data.request.status, "IN_PROGRESS");
   assert.equal((await api("PATCH", `/api/requests/${id}/status`, { token: landlord, body: { status: "WORK_DONE" } })).status, 200);
   const ok = await api("POST", `/api/requests/${id}/confirm`, { token: faith, body: { rating: 3 } });
   assert.equal(ok.data.request.status, "RESOLVED");
@@ -459,4 +465,218 @@ test("deposit: the landlord records it and the tenant sees what's left", async (
   assert.equal(after.depositLeft, 15000 - before.fromDeposit);
 
   await api("PUT", `/api/units/${unit.id}/deposit`, { token: landlord, body: { depositAmount: before.deposit } });
+});
+
+
+// ---------- verifier (draft 3, step 3) ----------
+
+let verifier;
+const decide = (id, body) => api("POST", `/api/requests/${id}/decision`, { token: verifier, body: { method: "CALL", notes: "Spoke to both sides", ...body } });
+
+test("verifier: signs up, is linked to a property, and only follows up", async () => {
+  const email = `verifier-${randomUUID().slice(0, 8)}@tms.test`;
+  const reg = await api("POST", "/api/auth/register", { body: { name: "New Verifier", email, password: "Password123", role: "VERIFIER" } });
+  assert.equal(reg.status, 201);
+  assert.equal(reg.data.user.role, "VERIFIER");
+
+  assert.equal((await api("PUT", "/api/properties/1/verifier", { token: landlord, body: { verifierEmail: "brian@tms.test" } })).status, 404, "not a verifier");
+  assert.equal((await api("PUT", "/api/properties/1/verifier", { token: landlord, body: { verifierEmail: email } })).status, 200);
+  const props = await api("GET", "/api/properties", { token: landlord });
+  assert.equal(props.data.properties[0].verifier.email, email);
+  // Put the demo verifier back.
+  assert.equal((await api("PUT", "/api/properties/1/verifier", { token: landlord, body: { verifierEmail: "verifier@tms.test" } })).status, 200);
+
+  verifier = await login("verifier@tms.test");
+  const list = await api("GET", "/api/requests", { token: verifier });
+  assert.equal(list.status, 200);
+  assert.ok(list.data.requests.length > 0, "sees the property's requests");
+  const id = list.data.requests[0].id;
+  assert.equal((await api("PATCH", `/api/requests/${id}/status`, { token: verifier, body: { status: "CANCELLED" } })).status, 403);
+  assert.equal((await api("POST", `/api/requests/${id}/decision`, { token: landlord, body: { decision: "CLOSE", method: "CALL", notes: "Trying it" } })).status, 403);
+});
+
+test("verifier queue: no reply, low rating and overdue jobs show up; a follow-up clears a low rating", async () => {
+  const { data } = await api("GET", "/api/verifier/queue", { token: verifier });
+  const kinds = (title) => data.items.find((i) => i.request.title === title)?.reasons.map((r) => r.kind) ?? [];
+  assert.ok(kinds("Bedroom window won't close").includes("NO_REPLY"));
+  assert.ok(kinds("Bathroom light flickering").includes("LOW_RATING"));
+  assert.ok(data.items.some((i) => i.reasons.some((r) => r.kind === "OVERDUE")));
+  assert.equal((await api("GET", "/api/verifier/queue", { token: landlord })).status, 403);
+
+  const low = data.items.find((i) => i.request.title === "Bathroom light flickering").request.id;
+  assert.equal((await api("POST", `/api/requests/${low}/follow-ups`, { token: verifier, body: { method: "CALL", notes: "x" } })).status, 400);
+  assert.equal(
+    (await api("POST", `/api/requests/${low}/follow-ups`, { token: verifier, body: { method: "CALL", notes: "Called Faith, electrician will recheck" } })).status,
+    201,
+  );
+  const after = await api("GET", "/api/verifier/queue", { token: verifier });
+  assert.ok(!after.data.items.some((i) => i.request.id === low));
+  const detail = await api("GET", `/api/requests/${low}`, { token: landlord });
+  assert.equal(detail.data.request.followUps.at(-1).verifier.name, "Peter Kamau");
+});
+
+test("verifier settles a disputed quote: reduce it, and the tenant can't dispute again", async () => {
+  const id = await kevinRequest("Wardrobe door off its hinge");
+  await quote(id, { payer: "TENANT", totalAmount: 2000, reason: "Door pulled off by the tenant" });
+  await answer(id, "DISPUTE", "The hinge was rusty, it just fell");
+
+  assert.equal((await decide(id, { decision: "CLOSE" })).status, 400, "not a decision for a disputed quote");
+  assert.equal((await decide(id, { decision: "REDUCE", amount: 2500 })).status, 400, "must be lower");
+  const r = await decide(id, { decision: "REDUCE", amount: 800 });
+  assert.equal(r.data.request.status, "QUOTED");
+  assert.equal(r.data.request.quoteTenantAmount, 800);
+  assert.equal(r.data.request.payer, "SHARED");
+  assert.equal(r.data.request.quoteUpheld, true);
+
+  assert.equal((await answer(id, "DISPUTE", "Still not paying")).status, 400);
+  assert.equal((await answer(id, "ACCEPT")).data.request.status, "IN_PROGRESS");
+});
+
+test("verifier can uphold or waive a disputed quote", async () => {
+  const a = await kevinRequest("Kitchen drawer broken");
+  await quote(a, { payer: "TENANT", totalAmount: 700, reason: "Drawer overloaded by the tenant" });
+  await answer(a, "DISPUTE", "It was already cracked");
+  const up = await decide(a, { decision: "UPHOLD" });
+  assert.equal(up.data.request.status, "QUOTED");
+  assert.equal(up.data.request.quoteTenantAmount, 700);
+
+  const b = await kevinRequest("Bathroom mirror cracked");
+  await quote(b, { payer: "TENANT", totalAmount: 1500, reason: "Mirror hit by the tenant" });
+  await answer(b, "DISPUTE", "It cracked from the wall moving");
+  const w = await decide(b, { decision: "WAIVE" });
+  assert.equal(w.data.request.status, "IN_PROGRESS");
+  assert.equal(w.data.request.payer, "LANDLORD");
+});
+
+test("verifier closes a job the tenant says isn't fixed, and the agreed charge is recorded", async () => {
+  const before = await charges();
+  const id = await kevinRequest("Window latch loose");
+  await quote(id, { payer: "TENANT", totalAmount: 500, reason: "Latch forced by the tenant" });
+  await answer(id, "ACCEPT");
+  await api("PATCH", `/api/requests/${id}/status`, { token: landlord, body: { status: "WORK_DONE", tenantCharge: 500, chargeMethod: "NEXT_RENT" } });
+  await api("POST", `/api/requests/${id}/reject`, { token: kevin, body: { reason: "The latch still wobbles" } });
+
+  const r = await decide(id, { decision: "CLOSE", method: "VISIT", notes: "Visited, the latch is firm and works" });
+  assert.equal(r.data.request.status, "RESOLVED");
+  const after = await charges();
+  assert.equal(after.charges.length, before.charges.length + 1);
+  assert.equal(after.addedToRent, before.addedToRent + 500);
+});
+
+// ---------- satisfaction summary (draft 3, step 5) ----------
+
+test("summary: ratings, reopened jobs, disputes and time to fix", async () => {
+  const { status, data } = await api("GET", "/api/stats", { token: landlord });
+  assert.equal(status, 200);
+  assert.ok(data.total > 0);
+  assert.ok(data.ratings > 0);
+  assert.ok(data.averageRating >= 1 && data.averageRating <= 5);
+  assert.equal(data.ratingCounts.length, 5);
+  assert.ok(data.reopened >= 1);
+  assert.ok(data.disputed >= 1);
+  assert.ok("HIGH" in data.timeToFix);
+  assert.equal((await api("GET", "/api/stats", { token: verifier })).status, 200);
+  assert.equal((await api("GET", "/api/stats", { token: brian })).status, 403);
+});
+
+// ---------- push notifications ----------
+
+test("push: the app gets the public key and can subscribe and unsubscribe a device", async () => {
+  const key = await api("GET", "/api/push/key", { token: brian });
+  assert.equal(key.status, 200);
+  assert.ok(key.data.publicKey.length > 40);
+  // The same key every time (it is kept in the database).
+  assert.equal((await api("GET", "/api/push/key", { token: faith })).data.publicKey, key.data.publicKey);
+
+  const sub = { endpoint: `https://push.example.invalid/${randomUUID()}`, keys: { p256dh: "BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7DkM", auth: "tBHItJI5svbpez7KI4CCXg" } };
+  assert.equal((await api("POST", "/api/push/subscribe", { token: brian, body: { ...sub, endpoint: "http://not-secure" } })).status, 400);
+  assert.equal((await api("POST", "/api/push/subscribe", { token: brian, body: sub })).status, 201);
+  assert.equal((await api("POST", "/api/push/subscribe", { token: brian, body: sub })).status, 201, "subscribing twice is fine");
+  assert.equal((await api("POST", "/api/push/unsubscribe", { token: brian, body: { endpoint: sub.endpoint } })).status, 200);
+});
+
+// ---------- move-out (draft 3, step 4) ----------
+
+async function brianUnit() {
+  const { data } = await api("GET", "/api/properties", { token: landlord });
+  return data.properties.flatMap((p) => p.units).find((u) => u.tenant?.email === "brian@tms.test");
+}
+
+test("condition record: landlord and verifier add notes, the tenant can read them", async () => {
+  const unit = await brianUnit();
+  assert.equal((await api("POST", `/api/units/${unit.id}/condition`, { token: landlord, body: { note: "Fresh paint in the bedroom" } })).status, 201);
+  assert.equal((await api("POST", `/api/units/${unit.id}/condition`, { token: verifier, body: { note: "Checked the meter box, fine" } })).status, 201);
+  assert.equal((await api("POST", `/api/units/${unit.id}/condition`, { token: brian, body: { note: "Trying to add" } })).status, 403);
+  const { data } = await api("GET", `/api/units/${unit.id}/condition`, { token: brian });
+  assert.ok(data.notes.length >= 2);
+  assert.equal((await api("GET", `/api/units/${unit.id}/condition`, { token: faith })).status, 404, "not her unit");
+});
+
+test("move-out: blocked until open answers are settled, then a final statement and the account is closed", async () => {
+  const unit = await brianUnit();
+  assert.equal((await api("POST", `/api/units/${unit.id}/move-out`, { token: brian })).status, 403);
+  const start = await api("POST", `/api/units/${unit.id}/move-out`, { token: landlord });
+  assert.equal(start.status, 201);
+  assert.equal((await api("POST", `/api/units/${unit.id}/move-out`, { token: landlord })).status, 400, "already started");
+  assert.ok(start.data.blockers.length > 0, "Brian still has the window fix to confirm");
+
+  const complete = (body) => api("POST", `/api/units/${unit.id}/move-out/complete`, { token: landlord, body });
+  assert.equal((await complete({ inspectionNotes: "All fine" })).status, 400);
+
+  // Settle each open item: the verifier checks finished work, the tenant answers quotes.
+  for (const b of start.data.blockers) {
+    if (["WORK_DONE", "NOT_FIXED"].includes(b.status)) await decide(b.id, { decision: "CLOSE", method: "VISIT", notes: "Checked at move-out, it works" });
+    if (b.status === "DISPUTED") await decide(b.id, { decision: "WAIVE" });
+  }
+  for (const b of (await api("GET", `/api/units/${unit.id}/move-out`, { token: landlord })).data.blockers) {
+    if (b.status === "QUOTED") await api("POST", `/api/requests/${b.id}/quote-response`, { token: brian, body: { choice: "ACCEPT" } });
+  }
+
+  assert.equal((await api("POST", `/api/units/${unit.id}/move-out/charges`, { token: landlord, body: { amount: 0, reason: "Nothing" } })).status, 400);
+  const withCharge = await api("POST", `/api/units/${unit.id}/move-out/charges`, { token: landlord, body: { amount: 1500, reason: "Broken towel rail" } });
+  assert.equal(withCharge.status, 201);
+  assert.equal(withCharge.data.inspectionCharges, 1500);
+  const preview = await api("GET", `/api/units/${unit.id}/move-out`, { token: verifier });
+  assert.equal(preview.status, 200);
+  assert.equal(preview.data.balance, preview.data.deposit - preview.data.fromDeposit - 1500);
+
+  const done = await complete({ inspectionNotes: "Clean, towel rail broken" });
+  assert.equal(done.status, 200, JSON.stringify(done.data));
+  assert.equal(done.data.balance, preview.data.balance);
+
+  // Brian's account is closed and the unit is vacant.
+  const loginAgain = await api("POST", "/api/auth/login", { body: { email: "brian@tms.test", password: "Password123" } });
+  assert.equal(loginAgain.status, 403);
+  const statements = await api("GET", "/api/move-outs", { token: landlord });
+  const statement = statements.data.moveOuts.find((m) => m.unit.id === unit.id);
+  assert.equal(statement.tenant.email, "brian@tms.test");
+  const one = await api("GET", `/api/move-outs/${statement.id}`, { token: landlord });
+  assert.equal(one.data.moveOut.charges[0].amount, 1500);
+
+  // Brian comes back: linking him again opens his account.
+  assert.equal((await api("PUT", `/api/units/${unit.id}/tenant`, { token: landlord, body: { tenantEmail: "brian@tms.test", depositAmount: 10000 } })).status, 200);
+  assert.equal((await api("POST", "/api/auth/login", { body: { email: "brian@tms.test", password: "Password123" } })).status, 200);
+});
+
+test("move-out can be cancelled", async () => {
+  const { data } = await api("GET", "/api/properties", { token: landlord });
+  const unit = data.properties.flatMap((p) => p.units).find((u) => u.tenant?.email === "faith@tms.test");
+  assert.equal((await api("POST", `/api/units/${unit.id}/move-out`, { token: landlord })).status, 201);
+  assert.equal((await api("PUT", `/api/units/${unit.id}/tenant`, { token: landlord, body: { tenantEmail: null } })).status, 400, "finish or cancel first");
+  assert.equal((await api("POST", `/api/units/${unit.id}/move-out/cancel`, { token: landlord })).status, 200);
+  assert.equal((await api("GET", `/api/units/${unit.id}/move-out`, { token: landlord })).status, 404);
+});
+
+test("without a verifier, the landlord takes back a job the tenant says isn't fixed", async () => {
+  const id = await workDoneRequest("Gate latch sticking");
+  await api("POST", `/api/requests/${id}/reject`, { token: faith, body: { reason: "Still sticks every morning" } });
+  // With a verifier on the property, the landlord can't.
+  assert.equal((await api("PATCH", `/api/requests/${id}/status`, { token: landlord, body: { status: "IN_PROGRESS" } })).status, 400);
+  await api("PUT", "/api/properties/1/verifier", { token: landlord, body: { verifierEmail: null } });
+  try {
+    const r = await api("PATCH", `/api/requests/${id}/status`, { token: landlord, body: { status: "IN_PROGRESS" } });
+    assert.equal(r.data.request.status, "IN_PROGRESS");
+  } finally {
+    await api("PUT", "/api/properties/1/verifier", { token: landlord, body: { verifierEmail: "verifier@tms.test" } });
+  }
 });

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
+import { Link } from "react-router";
 import { api, errorText } from "../lib/api.js";
-import { kes } from "../lib/format.js";
+import { formatDate, kes } from "../lib/format.js";
 import { Alert, EmptyState, Spinner } from "../components/ui.jsx";
 
 // Landlord: properties, their units, and which tenant lives in each.
@@ -40,7 +41,37 @@ export default function PropertiesPage() {
       {properties.map((p) => (
         <Property key={p.id} property={p} onChanged={load} />
       ))}
+      <Statements />
     </div>
+  );
+}
+
+// Finished move-outs, newest first.
+function Statements() {
+  const [moveOuts, setMoveOuts] = useState(null);
+  useEffect(() => {
+    api("/move-outs")
+      .then((d) => setMoveOuts(d.moveOuts))
+      .catch(() => setMoveOuts([]));
+  }, []);
+  if (!moveOuts?.length) return null;
+  return (
+    <section className="space-y-2">
+      <h2 className="text-sm font-semibold tracking-wide text-muted uppercase">Move-out statements</h2>
+      {moveOuts.map((m) => (
+        <Link key={m.id} to={`/statements/${m.id}`} className="card flex items-center justify-between gap-3 px-4 py-3 hover:border-brand-600">
+          <span className="min-w-0">
+            <span className="block truncate font-semibold">{m.tenant.name}</span>
+            <span className="block text-xs text-muted">
+              {m.unit.property.name}, {m.unit.label} · {formatDate(m.completedAt)}
+            </span>
+          </span>
+          <span className={`shrink-0 text-sm font-semibold tabular-nums ${m.balance < 0 ? "text-red-700" : "text-emerald-700"}`}>
+            {m.balance < 0 ? `Owes ${kes(-m.balance)}` : `Refund ${kes(m.balance)}`}
+          </span>
+        </Link>
+      ))}
+    </section>
   );
 }
 
@@ -99,6 +130,7 @@ function Property({ property: p, onChanged }) {
         <p className="text-sm text-muted">
           {p.location} · {occupied} of {p.units.length} units occupied
         </p>
+        <VerifierLine property={p} onChanged={onChanged} />
       </div>
       <ul className="divide-y divide-line">
         {p.units.map((u) => (
@@ -126,9 +158,74 @@ function Property({ property: p, onChanged }) {
   );
 }
 
+// The property's verifier: the independent third party who follows up on jobs.
+function VerifierLine({ property: p, onChanged }) {
+  const [editing, setEditing] = useState(false);
+  const [email, setEmail] = useState("");
+  const [error, setError] = useState("");
+
+  async function save(verifierEmail) {
+    setError("");
+    try {
+      await api(`/properties/${p.id}/verifier`, { method: "PUT", body: { verifierEmail } });
+      setEditing(false);
+      setEmail("");
+      onChanged();
+    } catch (err) {
+      setError(errorText(err));
+    }
+  }
+
+  return (
+    <div className="mt-1.5 text-sm">
+      {!editing && (
+        <p className="text-muted">
+          Verifier: {p.verifier ? <span className="text-ink">{p.verifier.name}</span> : "none yet"}{" "}
+          <button className="font-medium text-brand-700" onClick={() => setEditing(true)}>
+            {p.verifier ? "Change" : "Add"}
+          </button>
+        </p>
+      )}
+      {editing && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            save(email);
+          }}
+          className="mt-1 space-y-2"
+        >
+          <input
+            id={`verifier-email-${p.id}`}
+            className="input py-2"
+            type="email"
+            placeholder="Verifier's account email"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            required
+          />
+          <p className="text-xs text-muted">
+            A caretaker, agent or tenants' welfare officer who checks repairs independently. They sign up in the app as a verifier first.
+          </p>
+          <div className="flex gap-2">
+            <button className="btn btn-primary flex-1 py-2 text-sm">Save</button>
+            {p.verifier && (
+              <button type="button" className="btn btn-danger py-2 text-sm" onClick={() => save(null)}>
+                Remove
+              </button>
+            )}
+            <button type="button" className="btn btn-secondary py-2 text-sm" onClick={() => setEditing(false)}>
+              Cancel
+            </button>
+          </div>
+        </form>
+      )}
+      {error && <p className="mt-1 text-sm font-medium text-red-700">{error}</p>}
+    </div>
+  );
+}
+
 function Unit({ unit: u, onChanged }) {
   const [linking, setLinking] = useState(false);
-  const [confirmVacate, setConfirmVacate] = useState(false);
   const [email, setEmail] = useState("");
   const [deposit, setDeposit] = useState("");
   const [editingDeposit, setEditingDeposit] = useState(false);
@@ -141,7 +238,6 @@ function Unit({ unit: u, onChanged }) {
       if (tenantEmail && deposit !== "") body.depositAmount = Number(deposit);
       await api(`/units/${u.id}/tenant`, { method: "PUT", body });
       setLinking(false);
-      setConfirmVacate(false);
       setEmail("");
       setDeposit("");
       onChanged();
@@ -187,20 +283,20 @@ function Unit({ unit: u, onChanged }) {
           )}
         </div>
         {u.tenant ? (
-          confirmVacate ? (
-            <div className="flex shrink-0 gap-3 text-sm font-medium">
-              <button className="text-red-700" onClick={() => setTenant(null)}>
-                Yes, remove
-              </button>
-              <button className="text-muted" onClick={() => setConfirmVacate(false)}>
-                Keep
-              </button>
-            </div>
-          ) : (
-            <button className="shrink-0 text-sm font-medium text-red-700" onClick={() => setConfirmVacate(true)}>
-              Mark vacant
-            </button>
-          )
+          <div className="flex shrink-0 flex-col items-end gap-1 text-sm font-medium">
+            {u.moveOutStartedAt ? (
+              <Link to={`/units/${u.id}/move-out`} className="rounded-full bg-orange-50 px-2.5 py-1 text-orange-800 ring-1 ring-orange-300">
+                Moving out
+              </Link>
+            ) : (
+              <Link to={`/units/${u.id}/move-out`} className="text-red-700">
+                Move out
+              </Link>
+            )}
+            <Link to={`/units/${u.id}/condition`} className="text-brand-700">
+              Condition
+            </Link>
+          </div>
         ) : (
           !linking && (
             <button className="text-sm font-medium text-brand-700" onClick={() => setLinking(true)}>

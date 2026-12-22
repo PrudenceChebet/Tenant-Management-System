@@ -8,7 +8,7 @@ const FILTERS = [
   { key: "open", label: "Open", match: (r) => OPEN_STATUSES.includes(r.status) },
   { key: "new", label: "New", match: (r) => r.status === "SUBMITTED" },
   { key: "waiting", label: "Awaiting tenant", match: (r) => ["QUOTED", "WORK_DONE"].includes(r.status) },
-  { key: "disputed", label: "Disputed", match: (r) => r.status === "DISPUTED" },
+  { key: "disputed", label: "Disputed", match: (r) => ["DISPUTED", "NOT_FIXED"].includes(r.status) },
   { key: "closed", label: "Closed", match: (r) => !OPEN_STATUSES.includes(r.status) },
   { key: "all", label: "All", match: () => true },
 ];

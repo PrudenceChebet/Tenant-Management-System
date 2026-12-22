@@ -9,6 +9,11 @@ import NewRequestPage from "./pages/NewRequestPage.jsx";
 import RequestDetailPage from "./pages/RequestDetailPage.jsx";
 import PropertiesPage from "./pages/PropertiesPage.jsx";
 import ChargesPage from "./pages/ChargesPage.jsx";
+import VerifierHomePage from "./pages/VerifierHomePage.jsx";
+import SummaryPage from "./pages/SummaryPage.jsx";
+import MoveOutPage from "./pages/MoveOutPage.jsx";
+import StatementPage from "./pages/StatementPage.jsx";
+import ConditionPage from "./pages/ConditionPage.jsx";
 
 export default function App() {
   const { user } = useAuth();
@@ -24,17 +29,24 @@ export default function App() {
     );
   }
 
-  const isLandlord = user.role === "LANDLORD";
+  const { role } = user;
+  const home = { LANDLORD: <LandlordHomePage />, VERIFIER: <VerifierHomePage />, TENANT: <TenantHomePage /> }[role];
   return (
     <Routes>
       <Route element={<Layout />}>
-        <Route index element={isLandlord ? <LandlordHomePage /> : <TenantHomePage />} />
+        <Route index element={home} />
         <Route path="requests/:id" element={<RequestDetailPage />} />
-        <Route path="charges" element={<ChargesPage />} />
-        {isLandlord ? (
-          <Route path="properties" element={<PropertiesPage />} />
-        ) : (
-          <Route path="new" element={<NewRequestPage />} />
+        {role !== "VERIFIER" && <Route path="charges" element={<ChargesPage />} />}
+        {role === "TENANT" && <Route path="new" element={<NewRequestPage />} />}
+        {role === "LANDLORD" && <Route path="properties" element={<PropertiesPage />} />}
+        {role === "VERIFIER" && <Route path="jobs" element={<LandlordHomePage />} />}
+        {role !== "TENANT" && (
+          <>
+            <Route path="summary" element={<SummaryPage />} />
+            <Route path="units/:id/move-out" element={<MoveOutPage />} />
+            <Route path="units/:id/condition" element={<ConditionPage />} />
+            <Route path="statements/:id" element={<StatementPage />} />
+          </>
         )}
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />

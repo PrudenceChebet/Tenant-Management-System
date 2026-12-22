@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { api, getToken, setToken } from "./api.js";
+import { turnOffPush } from "./push.js";
 
 // Keeps track of who is logged in and shares it with every screen.
 
@@ -32,6 +33,8 @@ export function AuthProvider({ children }) {
   }, []);
 
   const logout = useCallback(async () => {
+    // Stop this device getting the next person's notifications.
+    await turnOffPush().catch(() => {});
     setToken(null);
     saveUser(null);
     // Remove cached API answers so the next person on this phone can't see them.

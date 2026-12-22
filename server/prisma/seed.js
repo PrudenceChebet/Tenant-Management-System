@@ -9,6 +9,11 @@ const hours = (h) => new Date(Date.now() - h * 3600 * 1000);
 
 async function main() {
   // Clear old demo data (children first because of foreign keys).
+  await prisma.pushSubscription.deleteMany();
+  await prisma.moveOutCharge.deleteMany();
+  await prisma.moveOut.deleteMany();
+  await prisma.conditionNote.deleteMany();
+  await prisma.followUp.deleteMany();
   await prisma.charge.deleteMany();
   await prisma.priorityOverride.deleteMany();
   await prisma.statusHistory.deleteMany();
@@ -20,7 +25,7 @@ async function main() {
 
   // Restart ids at 1 so the demo data always has the same ids
   // (the Postman collection relies on unit 4 and property 1).
-  for (const table of ["Charge", "PriorityOverride", "StatusHistory", "RequestPhoto", "MaintenanceRequest", "Unit", "Property", "User"]) {
+  for (const table of ["PushSubscription", "MoveOutCharge", "MoveOut", "ConditionNote", "FollowUp", "Charge", "PriorityOverride", "StatusHistory", "RequestPhoto", "MaintenanceRequest", "Unit", "Property", "User"]) {
     await prisma.$executeRawUnsafe(`ALTER TABLE \`${table}\` AUTO_INCREMENT = 1`);
   }
 
@@ -39,8 +44,13 @@ async function main() {
     tenants.push(await prisma.user.create({ data: { name, email, phone, passwordHash, role: "TENANT" } }));
   }
 
+  // The independent third party who follows up on jobs (draft 3).
+  const verifier = await prisma.user.create({
+    data: { name: "Peter Kamau", email: "verifier@tms.test", phone: "0712000005", passwordHash, role: "VERIFIER" },
+  });
+
   const property = await prisma.property.create({
-    data: { name: "Kimathi Court", location: "Nyeri, Kamakwa Road", landlordId: landlord.id },
+    data: { name: "Kimathi Court", location: "Nyeri, Kamakwa Road", landlordId: landlord.id, verifierId: verifier.id },
   });
 
   const units = [];
@@ -62,7 +72,7 @@ async function main() {
     {
       t: 1, title: "Kitchen socket sparks", category: "ELECTRICAL", locationInUnit: "kitchen",
       description: "The socket next to the fridge sparks when I plug in the kettle.",
-      priority: "HIGH", aiPriority: "HIGH", aiConfidence: 0.87, prioritySource: "AI", status: "ASSIGNED", ago: 20,
+      priority: "HIGH", aiPriority: "HIGH", aiConfidence: 0.87, prioritySource: "AI", status: "ASSIGNED", ago: 30,
     },
     {
       t: 2, title: "Wardrobe door hinge loose", category: "OTHER", locationInUnit: "bedroom",
@@ -78,7 +88,14 @@ async function main() {
     {
       t: 0, title: "Bedroom window won't close", category: "STRUCTURAL", locationInUnit: "bedroom",
       description: "The bedroom window frame is stuck and the window does not close fully at night.",
-      priority: "MEDIUM", aiPriority: "MEDIUM", aiConfidence: 0.72, prioritySource: "AI", status: "WORK_DONE", ago: 50,
+      priority: "MEDIUM", aiPriority: "MEDIUM", aiConfidence: 0.72, prioritySource: "AI", status: "WORK_DONE", ago: 100,
+    },
+    // A low rating, so the verifier's queue has a follow-up to do.
+    {
+      t: 1, title: "Bathroom light flickering", category: "ELECTRICAL", locationInUnit: "bathroom",
+      description: "The bathroom light flickers on and off when it is switched on.",
+      priority: "LOW", aiPriority: "LOW", aiConfidence: 0.69, prioritySource: "AI", status: "RESOLVED", ago: 160,
+      rating: 2, feedback: "It still flickers sometimes, and the electrician came two days late.",
     },
     // Tenant pays: one quote waiting for Faith's answer, one finished job
     // charged to Kevin's deposit.
@@ -178,7 +195,7 @@ async function main() {
     }
   }
 
-  console.log(`Seeded: 1 landlord, 3 tenants, 1 property, 4 units, ${samples.length} requests`);
+  console.log(`Seeded: 1 landlord, 1 verifier, 3 tenants, 1 property, 4 units, ${samples.length} requests`);
 }
 
 main()
