@@ -12,10 +12,12 @@ export default function Layout() {
     ? [
         { to: "/", label: "Requests", icon: ListIcon, end: true },
         { to: "/properties", label: "Properties", icon: HomeIcon },
+        { to: "/charges", label: "Charges", icon: WalletIcon },
       ]
     : [
         { to: "/", label: "My requests", icon: ListIcon, end: true },
         { to: "/new", label: "Report issue", icon: PlusIcon },
+        { to: "/charges", label: "Charges", icon: WalletIcon },
       ];
 
   return (
@@ -80,6 +82,12 @@ const PlusIcon = () => (
   <svg {...iconProps}>
     <circle cx="12" cy="12" r="9" />
     <path d="M12 8v8M8 12h8" />
+  </svg>
+);
+const WalletIcon = () => (
+  <svg {...iconProps}>
+    <rect x="3" y="6" width="18" height="13" rx="2" />
+    <path d="M3 10h18M16 14.5h2" />
   </svg>
 );
 const HomeIcon = () => (

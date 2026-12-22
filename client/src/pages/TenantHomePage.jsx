@@ -3,7 +3,7 @@ import { Link, useLocation } from "react-router";
 import { useAuth } from "../lib/auth.jsx";
 import { useRequests } from "../lib/useRequests.js";
 import { discard, retry, useQueue } from "../lib/offlineQueue.js";
-import { OPEN_STATUSES, categoryLabel, timeAgo } from "../lib/format.js";
+import { OPEN_STATUSES, TENANT_TURN, categoryLabel, timeAgo } from "../lib/format.js";
 import RequestCard from "../components/RequestCard.jsx";
 import { Alert, EmptyState, Spinner, StatusChip } from "../components/ui.jsx";
 
@@ -25,9 +25,9 @@ export default function TenantHomePage() {
     return () => clearInterval(timer);
   }, [user.unit, refresh]);
 
-  // Jobs the landlord says are done wait for the tenant to check them.
-  const toCheck = requests?.filter((r) => r.status === "WORK_DONE") ?? [];
-  const open = requests?.filter((r) => OPEN_STATUSES.includes(r.status) && r.status !== "WORK_DONE") ?? [];
+  // Quotes to answer and finished jobs to check wait for the tenant.
+  const toCheck = requests?.filter((r) => TENANT_TURN.includes(r.status)) ?? [];
+  const open = requests?.filter((r) => OPEN_STATUSES.includes(r.status) && !TENANT_TURN.includes(r.status)) ?? [];
   const closed = requests?.filter((r) => !OPEN_STATUSES.includes(r.status)) ?? [];
 
   return (
@@ -87,8 +87,8 @@ export default function TenantHomePage() {
 
       {toCheck.length > 0 && (
         <section className="space-y-2.5">
-          <h2 className="text-sm font-semibold tracking-wide text-teal-800 uppercase">Check the fix</h2>
-          <p className="text-sm text-muted">Your landlord says these are fixed. Open each one to confirm it and rate the job, or say it's not fixed.</p>
+          <h2 className="text-sm font-semibold tracking-wide text-teal-800 uppercase">Waiting for you</h2>
+          <p className="text-sm text-muted">Answer a quote, or check a job your landlord says is fixed. Open each one to reply.</p>
           {toCheck.map((r) => (
             <RequestCard key={r.id} request={r} />
           ))}

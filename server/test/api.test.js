@@ -123,7 +123,7 @@ test("tenants only see their own requests", async () => {
 
 test("landlord list: open requests first, HIGH before MEDIUM before LOW", async () => {
   const { data } = await api("GET", "/api/requests", { token: landlord });
-  const open = new Set(["SUBMITTED", "ASSIGNED", "IN_PROGRESS", "WORK_DONE"]);
+  const open = new Set(["SUBMITTED", "ASSIGNED", "QUOTED", "DISPUTED", "IN_PROGRESS", "WORK_DONE"]);
   const rank = { HIGH: 0, MEDIUM: 1, LOW: 2 };
   for (let i = 1; i < data.requests.length; i++) {
     const a = data.requests[i - 1];
@@ -333,4 +333,130 @@ test("photos: wrong file types, too many photos and other people's requests are 
   await uploadPhotos(brian, id, Array.from({ length: 2 }, (_, i) => ({ data: PNG, type: "image/png", name: `b${i}.png` })));
   const sixth = await uploadPhotos(brian, id, [{ data: PNG, type: "image/png", name: "c.png" }]);
   assert.equal(sixth.status, 400);
+});
+
+// ---------- quotes and charges (draft 3, step 2) ----------
+
+let kevin;
+
+// A new request for kevin, set to the given priority by the landlord so the
+// test doesn't depend on what the AI or the keyword rules decide.
+async function kevinRequest(title, priority = "MEDIUM") {
+  kevin ??= await login("kevin@tms.test");
+  const { data } = await api("POST", "/api/requests", { token: kevin, body: newRequest({ title, description: `${title}, please have a look at it` }) });
+  if (data.request.priority !== priority) {
+    await api("PATCH", `/api/requests/${data.request.id}/priority`, { token: landlord, body: { priority, reason: "Set for the test" } });
+  }
+  return data.request.id;
+}
+const quote = (id, body) => api("POST", `/api/requests/${id}/quote`, { token: landlord, body });
+const answer = (id, choice, note) => api("POST", `/api/requests/${id}/quote-response`, { token: kevin, body: { choice, note } });
+const charges = async () => (await api("GET", "/api/charges", { token: kevin })).data;
+
+test("quote: only the landlord sends one, amounts are checked, work can't start until the tenant answers", async () => {
+  const id = await kevinRequest("Curtain rail pulled off");
+  assert.equal((await quote(id, { payer: "SHARED", totalAmount: 1000, tenantAmount: 1000, reason: "Pulled off by tenant" })).status, 400, "shared needs a smaller share");
+  assert.equal((await quote(id, { payer: "TENANT", totalAmount: 0, reason: "Pulled off by tenant" })).status, 400);
+  assert.equal((await quote(id, { payer: "TENANT", totalAmount: 800 })).status, 400, "needs a reason");
+  assert.equal((await api("POST", `/api/requests/${id}/quote`, { token: kevin, body: { payer: "TENANT", totalAmount: 800, reason: "Pulled off by tenant" } })).status, 403);
+
+  const q = await quote(id, { payer: "TENANT", totalAmount: 800, reason: "Pulled off by tenant" });
+  assert.equal(q.status, 200);
+  assert.equal(q.data.request.status, "QUOTED");
+  assert.equal(q.data.request.quoteTenantAmount, 800);
+  assert.equal((await api("PATCH", `/api/requests/${id}/status`, { token: landlord, body: { status: "IN_PROGRESS" } })).status, 400);
+});
+
+test("tenant accepts a quote: charge can't go above it, and is recorded when the fix is confirmed", async () => {
+  const before = await charges();
+  const id = await kevinRequest("Toilet seat cracked");
+  await quote(id, { payer: "TENANT", totalAmount: 2500, reason: "Cracked by the tenant standing on it" });
+  assert.equal((await answer(id, "ACCEPT")).data.request.status, "IN_PROGRESS");
+
+  const done = (body) => api("PATCH", `/api/requests/${id}/status`, { token: landlord, body: { status: "WORK_DONE", ...body } });
+  assert.equal((await done({})).status, 400, "tenant's charge is required");
+  assert.equal((await done({ tenantCharge: 3000, chargeMethod: "DEPOSIT" })).status, 400, "above the quote");
+  assert.equal((await done({ tenantCharge: 2000 })).status, 400, "needs a method");
+  assert.equal((await done({ tenantCharge: 2000, chargeMethod: "DEPOSIT", finalCost: 2200 })).status, 200);
+
+  // Nothing is charged until the tenant confirms.
+  assert.equal((await charges()).charges.length, before.charges.length);
+  const ok = await api("POST", `/api/requests/${id}/confirm`, { token: kevin, body: { rating: 4 } });
+  assert.equal(ok.data.request.status, "RESOLVED");
+
+  const after = await charges();
+  assert.equal(after.charges.length, before.charges.length + 1);
+  assert.equal(after.charges[0].amount, 2000);
+  assert.equal(after.charges[0].request.id, id);
+  assert.equal(after.depositLeft, before.depositLeft - 2000);
+
+  // The landlord sees the same balance on the unit.
+  const { data } = await api("GET", "/api/properties", { token: landlord });
+  const unit = data.properties.flatMap((p) => p.units).find((u) => u.tenant?.email === "kevin@tms.test");
+  assert.equal(unit.depositLeft, after.depositLeft);
+
+  const detail = await api("GET", `/api/requests/${id}`, { token: kevin });
+  assert.equal(detail.data.request.charge.amount, 2000);
+});
+
+test("landlord pays: the tenant can't be charged", async () => {
+  const before = await charges();
+  const id = await kevinRequest("Ceiling paint peeling");
+  for (const status of ["ASSIGNED", "IN_PROGRESS"]) await api("PATCH", `/api/requests/${id}/status`, { token: landlord, body: { status } });
+  const bad = await api("PATCH", `/api/requests/${id}/status`, { token: landlord, body: { status: "WORK_DONE", tenantCharge: 500, chargeMethod: "NEXT_RENT" } });
+  assert.equal(bad.status, 400);
+  assert.equal((await api("PATCH", `/api/requests/${id}/status`, { token: landlord, body: { status: "WORK_DONE", finalCost: 3000 } })).status, 200);
+  await api("POST", `/api/requests/${id}/confirm`, { token: kevin, body: { rating: 5 } });
+  assert.equal((await charges()).charges.length, before.charges.length);
+});
+
+test("dispute: needs a reason, then the landlord sends a new quote or pays", async () => {
+  const id = await kevinRequest("Door handle broken");
+  await quote(id, { payer: "TENANT", totalAmount: 1500, reason: "Handle broken by the tenant" });
+  assert.equal((await answer(id, "DISPUTE")).status, 400);
+  assert.equal((await answer(id, "DISPUTE", "It was already loose when I moved in")).data.request.status, "DISPUTED");
+
+  const again = await quote(id, { payer: "SHARED", totalAmount: 1500, tenantAmount: 500, reason: "Handle was old, sharing the cost" });
+  assert.equal(again.data.request.status, "QUOTED");
+  await answer(id, "DISPUTE", "I still don't think I should pay");
+
+  const pays = await api("POST", `/api/requests/${id}/landlord-pays`, { token: landlord, body: { note: "Fair enough" } });
+  assert.equal(pays.data.request.status, "IN_PROGRESS");
+  assert.equal(pays.data.request.payer, "LANDLORD");
+  assert.equal(pays.data.request.quoteTenantAmount, null);
+});
+
+test("fix it myself needs a photo, leave it closes the request, and neither is allowed for high priority", async () => {
+  const id = await kevinRequest("Shelf bracket loose", "LOW");
+  await quote(id, { payer: "TENANT", totalAmount: 600, reason: "Overloaded by the tenant" });
+  assert.equal((await answer(id, "FIX_MYSELF", "I screwed it back in")).status, 400, "no photo yet");
+  assert.equal((await uploadPhotos(kevin, id, [{ data: PNG, type: "image/png", name: "fixed.png" }])).status, 201);
+  const fixed = await answer(id, "FIX_MYSELF", "I screwed it back in");
+  assert.equal(fixed.data.request.status, "FIXED_BY_TENANT");
+  assert.equal((await uploadPhotos(kevin, id, [{ data: PNG, type: "image/png", name: "late.png" }])).status, 400, "closed now");
+
+  const id2 = await kevinRequest("Small scratch on wall", "LOW");
+  await quote(id2, { payer: "TENANT", totalAmount: 400, reason: "Scratched by tenant furniture" });
+  assert.equal((await answer(id2, "LEAVE", "I can live with it")).data.request.status, "DECLINED_BY_TENANT");
+
+  const id3 = await kevinRequest("Exposed wire in socket", "HIGH");
+  await quote(id3, { payer: "TENANT", totalAmount: 900, reason: "Socket cover broken by tenant" });
+  assert.equal((await answer(id3, "LEAVE")).status, 400);
+  assert.equal((await answer(id3, "FIX_MYSELF", "I taped it")).status, 400);
+  assert.equal((await answer(id3, "ACCEPT")).data.request.status, "IN_PROGRESS");
+});
+
+test("deposit: the landlord records it and the tenant sees what's left", async () => {
+  const { data } = await api("GET", "/api/properties", { token: landlord });
+  const unit = data.properties.flatMap((p) => p.units).find((u) => u.tenant?.email === "kevin@tms.test");
+  const before = await charges();
+
+  assert.equal((await api("PUT", `/api/units/${unit.id}/deposit`, { token: landlord, body: { depositAmount: -5 } })).status, 400);
+  assert.equal((await api("PUT", `/api/units/${unit.id}/deposit`, { token: kevin, body: { depositAmount: 15000 } })).status, 403);
+  assert.equal((await api("PUT", `/api/units/${unit.id}/deposit`, { token: landlord, body: { depositAmount: 15000 } })).status, 200);
+  const after = await charges();
+  assert.equal(after.deposit, 15000);
+  assert.equal(after.depositLeft, 15000 - before.fromDeposit);
+
+  await api("PUT", `/api/units/${unit.id}/deposit`, { token: landlord, body: { depositAmount: before.deposit } });
 });

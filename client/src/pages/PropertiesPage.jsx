@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { api } from "../lib/api.js";
+import { api, errorText } from "../lib/api.js";
+import { kes } from "../lib/format.js";
 import { Alert, EmptyState, Spinner } from "../components/ui.jsx";
 
 // Landlord: properties, their units, and which tenant lives in each.
@@ -129,18 +130,36 @@ function Unit({ unit: u, onChanged }) {
   const [linking, setLinking] = useState(false);
   const [confirmVacate, setConfirmVacate] = useState(false);
   const [email, setEmail] = useState("");
+  const [deposit, setDeposit] = useState("");
+  const [editingDeposit, setEditingDeposit] = useState(false);
   const [error, setError] = useState("");
 
   async function setTenant(tenantEmail) {
     setError("");
     try {
-      await api(`/units/${u.id}/tenant`, { method: "PUT", body: { tenantEmail } });
+      const body = { tenantEmail };
+      if (tenantEmail && deposit !== "") body.depositAmount = Number(deposit);
+      await api(`/units/${u.id}/tenant`, { method: "PUT", body });
       setLinking(false);
       setConfirmVacate(false);
       setEmail("");
+      setDeposit("");
       onChanged();
     } catch (err) {
-      setError(err.message);
+      setError(errorText(err));
+    }
+  }
+
+  async function saveDeposit(e) {
+    e.preventDefault();
+    setError("");
+    try {
+      await api(`/units/${u.id}/deposit`, { method: "PUT", body: { depositAmount: Number(deposit) } });
+      setEditingDeposit(false);
+      setDeposit("");
+      onChanged();
+    } catch (err) {
+      setError(errorText(err));
     }
   }
 
@@ -150,6 +169,22 @@ function Unit({ unit: u, onChanged }) {
         <div className="min-w-0">
           <p className="font-semibold">Unit {u.label}</p>
           <p className="truncate text-sm text-muted">{u.tenant ? `${u.tenant.name} · ${u.tenant.email}` : "Vacant"}</p>
+          {u.tenant && !editingDeposit && (
+            <p className="text-sm text-muted">
+              Deposit {kes(u.depositAmount)}
+              {u.depositLeft !== u.depositAmount && ` · ${kes(Math.max(u.depositLeft, 0))} left`}
+              {u.depositLeft < 0 && <span className="text-red-700"> · tenant owes {kes(-u.depositLeft)}</span>}{" "}
+              <button
+                className="font-medium text-brand-700"
+                onClick={() => {
+                  setDeposit(String(u.depositAmount));
+                  setEditingDeposit(true);
+                }}
+              >
+                Edit
+              </button>
+            </p>
+          )}
         </div>
         {u.tenant ? (
           confirmVacate ? (
@@ -174,6 +209,26 @@ function Unit({ unit: u, onChanged }) {
           )
         )}
       </div>
+      {editingDeposit && (
+        <form onSubmit={saveDeposit} className="mt-3 flex gap-2">
+          <input
+            id={`deposit-${u.id}`}
+            className="input py-2"
+            type="number"
+            min="0"
+            step="1"
+            inputMode="numeric"
+            aria-label="Deposit in KES"
+            value={deposit}
+            onChange={(e) => setDeposit(e.target.value)}
+            required
+          />
+          <button className="btn btn-primary py-2 text-sm">Save</button>
+          <button type="button" className="btn btn-secondary py-2 text-sm" onClick={() => setEditingDeposit(false)}>
+            Cancel
+          </button>
+        </form>
+      )}
       {linking && (
         <form
           onSubmit={(e) => {
@@ -190,6 +245,17 @@ function Unit({ unit: u, onChanged }) {
             value={email}
             onChange={(e) => setEmail(e.target.value)}
             required
+          />
+          <input
+            id={`tenant-deposit-${u.id}`}
+            className="input py-2"
+            type="number"
+            min="0"
+            step="1"
+            inputMode="numeric"
+            placeholder="Deposit paid, in KES (optional)"
+            value={deposit}
+            onChange={(e) => setDeposit(e.target.value)}
           />
           <p className="text-xs text-muted">The tenant must create their account in the app first.</p>
           <div className="flex gap-2">

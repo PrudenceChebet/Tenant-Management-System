@@ -8,6 +8,7 @@ import LandlordHomePage from "./pages/LandlordHomePage.jsx";
 import NewRequestPage from "./pages/NewRequestPage.jsx";
 import RequestDetailPage from "./pages/RequestDetailPage.jsx";
 import PropertiesPage from "./pages/PropertiesPage.jsx";
+import ChargesPage from "./pages/ChargesPage.jsx";
 
 export default function App() {
   const { user } = useAuth();
@@ -29,6 +30,7 @@ export default function App() {
       <Route element={<Layout />}>
         <Route index element={isLandlord ? <LandlordHomePage /> : <TenantHomePage />} />
         <Route path="requests/:id" element={<RequestDetailPage />} />
+        <Route path="charges" element={<ChargesPage />} />
         {isLandlord ? (
           <Route path="properties" element={<PropertiesPage />} />
         ) : (

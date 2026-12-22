@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link, useLocation, useParams } from "react-router";
 import { useAuth } from "../lib/auth.jsx";
-import { api } from "../lib/api.js";
+import { api, errorText } from "../lib/api.js";
 import {
   ACTIVE_STATUSES,
+  METHOD_LABEL,
   NEXT_STATUS,
   NEXT_STATUS_ACTION,
+  PAYER_LABEL,
   PRIORITY,
   STATUS,
   categoryLabel,
   formatDate,
+  kes,
   prioritySourceText,
   timeAgo,
 } from "../lib/format.js";
@@ -101,6 +104,18 @@ export default function RequestDetailPage() {
         <p className="rounded-xl bg-ground p-3 text-[15px] leading-relaxed whitespace-pre-wrap">{r.description}</p>
       </div>
 
+      {!isLandlord && r.status === "QUOTED" && <QuoteAnswer request={r} onChanged={load} />}
+      {!isLandlord && r.status === "DISPUTED" && (
+        <Alert kind="info">You disputed this quote. Your landlord will send a new quote or agree to pay for the repair.</Alert>
+      )}
+      {r.status === "FIXED_BY_TENANT" && (
+        <Alert kind="success">{isLandlord ? "The tenant" : "You"} fixed this after the quote. See the photos and the note in Progress below.</Alert>
+      )}
+      {r.status === "DECLINED_BY_TENANT" && (
+        <Alert kind="info">
+          {isLandlord ? "The tenant" : "You"} chose to leave this as it is after the quote, so the problem is still in the unit and stays on record.
+        </Alert>
+      )}
       {!isLandlord && r.status === "WORK_DONE" && <TenantCheck request={r} onChanged={load} />}
       {isLandlord && r.status === "WORK_DONE" && (
         <Alert kind="info">
@@ -109,6 +124,7 @@ export default function RequestDetailPage() {
         </Alert>
       )}
       {r.rating != null && <RatingCard request={r} isLandlord={isLandlord} />}
+      {(r.payer !== "LANDLORD" || r.finalCost != null || r.charge) && <CostCard request={r} isLandlord={isLandlord} />}
 
       <Photos request={r} canEdit={!isLandlord && ACTIVE_STATUSES.includes(r.status)} onChanged={load} />
 
@@ -276,46 +292,379 @@ function PriorityCard({ request: r, canOverride, onChanged }) {
   );
 }
 
+// The landlord moves the request along. Before work starts they can send
+// a quote if the tenant should pay all or part; at "Mark work done" they
+// record the cost and, for a quoted job, what the tenant actually pays.
 function LandlordActions({ request: r, onChanged }) {
   const [note, setNote] = useState("");
+  const [quoting, setQuoting] = useState(false);
+  const [cost, setCost] = useState({ finalCost: "", tenantCharge: r.quoteTenantAmount ?? "", chargeMethod: "DEPOSIT" });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const next = NEXT_STATUS[r.status];
-  if (next.length === 0) return null;
+  const canQuote = ["SUBMITTED", "ASSIGNED", "DISPUTED"].includes(r.status);
+  const tenantPays = r.payer !== "LANDLORD";
 
-  async function move(status) {
+  async function run(call) {
     setBusy(true);
     setError("");
     try {
-      await api(`/requests/${r.id}/status`, { method: "PATCH", body: { status, note: note.trim() || undefined } });
+      await call();
       setNote("");
       await onChanged();
     } catch (err) {
-      setError(err.message);
+      setError(errorText(err));
     } finally {
       setBusy(false);
     }
   }
 
+  function move(status) {
+    const body = { status, note: note.trim() || undefined };
+    if (status === "WORK_DONE") {
+      if (cost.finalCost !== "") body.finalCost = Number(cost.finalCost);
+      if (tenantPays) {
+        body.tenantCharge = cost.tenantCharge === "" ? undefined : Number(cost.tenantCharge);
+        if (body.tenantCharge > 0) body.chargeMethod = cost.chargeMethod;
+      }
+    }
+    return run(() => api(`/requests/${r.id}/status`, { method: "PATCH", body }));
+  }
+
+  const landlordPays = () =>
+    run(() => api(`/requests/${r.id}/landlord-pays`, { method: "POST", body: { note: note.trim() || undefined } }));
+
+  if (r.status === "QUOTED") {
+    return (
+      <div className="card space-y-3 p-4">
+        <p className="font-semibold">Waiting for the tenant</p>
+        <p className="text-sm text-muted">
+          You sent a quote. {r.tenant.name} can accept it, fix it themselves, leave it, or dispute it. Nothing happens until they answer.
+        </p>
+        {error && <Alert>{error}</Alert>}
+        <button disabled={busy} onClick={landlordPays} className="btn btn-secondary w-full">
+          Withdraw the quote and pay for it myself
+        </button>
+      </div>
+    );
+  }
+  if (next.length === 0 && !canQuote) return null;
+
+  const dispute = r.status === "DISPUTED" ? [...r.history].reverse().find((h) => h.toStatus === "DISPUTED") : null;
+
   return (
     <div className="card space-y-3 p-4">
-      <p className="font-semibold">Update status</p>
+      <p className="font-semibold">{dispute ? "The tenant disputes your quote" : "Update status"}</p>
+      {dispute?.note && <p className="rounded-xl bg-red-50 p-3 text-sm text-red-900">{dispute.note}</p>}
+      {dispute && <p className="text-sm text-muted">Send a new quote, or withdraw it and pay for the repair yourself.</p>}
       {error && <Alert>{error}</Alert>}
-      <input
-        id="status-note"
-        className="input"
-        placeholder="Note for the tenant (optional), e.g. Plumber coming at 9am"
-        maxLength={255}
-        value={note}
-        onChange={(e) => setNote(e.target.value)}
-      />
-      <div className="flex flex-wrap gap-2">
-        {next.map((s) => (
-          <button key={s} disabled={busy} onClick={() => move(s)} className={`btn flex-1 ${s === "CANCELLED" ? "btn-danger" : "btn-primary"}`}>
-            {NEXT_STATUS_ACTION[s]}
+
+      {next.length > 0 && (
+        <>
+          {next.includes("WORK_DONE") && <WorkDoneCost request={r} cost={cost} setCost={setCost} />}
+          <input
+            id="status-note"
+            className="input"
+            placeholder="Note for the tenant (optional), e.g. Plumber coming at 9am"
+            maxLength={200}
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+          />
+          <div className="flex flex-wrap gap-2">
+            {next.map((s) => (
+              <button key={s} disabled={busy} onClick={() => move(s)} className={`btn flex-1 ${s === "CANCELLED" ? "btn-danger" : "btn-primary"}`}>
+                {NEXT_STATUS_ACTION[s]}
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+
+      {dispute && (
+        <button disabled={busy} onClick={landlordPays} className="btn btn-primary w-full">
+          I'll pay for it, start the work
+        </button>
+      )}
+
+      {canQuote &&
+        (quoting ? (
+          <QuoteForm request={r} onCancel={() => setQuoting(false)} onSent={onChanged} />
+        ) : (
+          <div className="border-t border-line pt-3">
+            <button onClick={() => setQuoting(true)} className="btn btn-secondary w-full">
+              {dispute ? "Send a new quote" : "Tenant should pay? Send a quote first"}
+            </button>
+            {!dispute && <p className="mt-1.5 text-xs text-muted">Only if the tenant caused the damage or you agreed to share the cost.</p>}
+          </div>
+        ))}
+    </div>
+  );
+}
+
+// Cost fields shown with "Mark work done".
+function WorkDoneCost({ request: r, cost, setCost }) {
+  const set = (key) => (e) => setCost((c) => ({ ...c, [key]: e.target.value }));
+  return (
+    <div className="space-y-2.5 rounded-xl bg-ground p-3">
+      <label className="block text-sm">
+        <span className="font-medium">What did the job cost? (KES, optional)</span>
+        <input id="final-cost" className="input mt-1 py-2" type="number" min="0" step="1" inputMode="numeric" value={cost.finalCost} onChange={set("finalCost")} />
+      </label>
+      {r.payer !== "LANDLORD" && (
+        <>
+          <label className="block text-sm">
+            <span className="font-medium">Tenant pays (KES)</span>
+            <span className="block text-xs text-muted">At most {kes(r.quoteTenantAmount)}, the amount they accepted in the quote.</span>
+            <input
+              id="tenant-charge"
+              className="input mt-1 py-2"
+              type="number"
+              min="0"
+              max={r.quoteTenantAmount}
+              step="1"
+              inputMode="numeric"
+              value={cost.tenantCharge}
+              onChange={set("tenantCharge")}
+            />
+          </label>
+          {Number(cost.tenantCharge) > 0 && (
+            <fieldset className="space-y-1 text-sm">
+              <legend className="mb-1 font-medium">How will they pay?</legend>
+              {Object.entries(METHOD_LABEL).map(([key, label]) => (
+                <label key={key} className="flex items-center gap-2">
+                  <input type="radio" name="charge-method" value={key} checked={cost.chargeMethod === key} onChange={set("chargeMethod")} />
+                  {label}
+                </label>
+              ))}
+            </fieldset>
+          )}
+          <p className="text-xs text-muted">The charge is recorded once the tenant confirms the fix.</p>
+        </>
+      )}
+    </div>
+  );
+}
+
+// The landlord's quote for a job the tenant pays all (TENANT) or part (SHARED) of.
+function QuoteForm({ request: r, onCancel, onSent }) {
+  const [q, setQ] = useState({ payer: "TENANT", totalAmount: "", tenantAmount: "", reason: "" });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const set = (key) => (e) => setQ((v) => ({ ...v, [key]: e.target.value }));
+
+  async function send(e) {
+    e.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      const body = { payer: q.payer, totalAmount: Number(q.totalAmount), reason: q.reason.trim() };
+      if (q.payer === "SHARED") body.tenantAmount = Number(q.tenantAmount);
+      await api(`/requests/${r.id}/quote`, { method: "POST", body });
+      await onSent();
+    } catch (err) {
+      setError(errorText(err));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form onSubmit={send} className="space-y-3 border-t border-line pt-3">
+      <p className="font-semibold">Quote for {r.tenant.name}</p>
+      {error && <Alert>{error}</Alert>}
+      <fieldset className="grid grid-cols-2 gap-2 text-sm">
+        <legend className="sr-only">Who pays</legend>
+        {[
+          ["TENANT", "Tenant pays all"],
+          ["SHARED", "Share the cost"],
+        ].map(([key, label]) => (
+          <label key={key} className={`btn border py-2 text-sm ${q.payer === key ? "border-brand-600 bg-brand-50 text-brand-800" : "border-line bg-white"}`}>
+            <input type="radio" name="payer" value={key} checked={q.payer === key} onChange={set("payer")} className="sr-only" />
+            {label}
+          </label>
+        ))}
+      </fieldset>
+      <label className="block text-sm">
+        <span className="font-medium">Total cost of the repair (KES)</span>
+        <input id="quote-total" className="input mt-1 py-2" type="number" min="1" step="1" inputMode="numeric" required value={q.totalAmount} onChange={set("totalAmount")} />
+      </label>
+      {q.payer === "SHARED" && (
+        <label className="block text-sm">
+          <span className="font-medium">Tenant's share (KES)</span>
+          <input id="quote-share" className="input mt-1 py-2" type="number" min="1" step="1" inputMode="numeric" required value={q.tenantAmount} onChange={set("tenantAmount")} />
+        </label>
+      )}
+      <label className="block text-sm">
+        <span className="font-medium">Why should the tenant pay?</span>
+        <textarea
+          id="quote-reason"
+          className="input mt-1 min-h-20"
+          placeholder="e.g. Window broken by a ball, tenant damage"
+          maxLength={200}
+          required
+          value={q.reason}
+          onChange={set("reason")}
+        />
+      </label>
+      <div className="flex gap-2">
+        <button className="btn btn-primary flex-1" disabled={busy}>
+          Send quote
+        </button>
+        <button type="button" className="btn btn-secondary" onClick={onCancel}>
+          Cancel
+        </button>
+      </div>
+    </form>
+  );
+}
+
+// The tenant answers a quote. High priority problems must be repaired
+// properly, so for those only "accept" and "dispute" are offered.
+function QuoteAnswer({ request: r, onChanged }) {
+  const [choice, setChoice] = useState(null);
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const high = r.priority === "HIGH";
+
+  async function send(e) {
+    e.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      await api(`/requests/${r.id}/quote-response`, { method: "POST", body: { choice, note: note.trim() || undefined } });
+      await onChanged();
+    } catch (err) {
+      setError(errorText(err));
+      setBusy(false);
+    }
+  }
+
+  const options = [
+    ["ACCEPT", "Accept the quote"],
+    ["DISPUTE", "I don't agree"],
+    ...(high ? [] : [["FIX_MYSELF", "I'll fix it myself"], ["LEAVE", "Leave it as it is"]]),
+  ];
+  const form = {
+    ACCEPT: { text: `Your landlord will go ahead with the repair. You'll pay up to ${kes(r.quoteTenantAmount)}.`, button: "Accept and go ahead" },
+    DISPUTE: { label: "Why don't you agree?", placeholder: "e.g. It was already broken when I moved in", button: "Send to landlord", required: true },
+    FIX_MYSELF: {
+      text: "First add a photo of the finished fix in Photos below, so your landlord can see it.",
+      label: "What did you do?",
+      placeholder: "e.g. Replaced the glass with a fundi",
+      button: "Tell landlord it's fixed",
+      required: true,
+    },
+    LEAVE: {
+      text: "The problem stays in your unit and on the record. Nothing is charged.",
+      label: "Anything to add? (optional)",
+      placeholder: "",
+      button: "Leave it as it is",
+    },
+  }[choice];
+
+  return (
+    <div className="card space-y-3 border-orange-300 p-4">
+      <div>
+        <p className="font-semibold">Your landlord sent a quote</p>
+        <p className="text-sm text-muted">Nothing will be done until you answer.</p>
+      </div>
+      <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
+        <dt className="text-muted">Repair cost</dt>
+        <dd>{kes(r.quoteAmount)}</dd>
+        <dt className="text-muted">You pay</dt>
+        <dd className="font-semibold">{kes(r.quoteTenantAmount)}</dd>
+        <dt className="text-muted">Reason</dt>
+        <dd>{r.chargeReason}</dd>
+      </dl>
+      {high && <p className="text-xs text-muted">This is a high priority problem, so it has to be repaired by your landlord.</p>}
+      {error && <Alert>{error}</Alert>}
+
+      <div className="grid grid-cols-2 gap-2">
+        {options.map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => {
+              setChoice(key);
+              setError("");
+            }}
+            className={`btn border py-2.5 text-sm ${choice === key ? "border-brand-600 bg-brand-50 text-brand-800" : "border-line bg-white"}`}
+          >
+            {label}
           </button>
         ))}
       </div>
+
+      {form && (
+        <form onSubmit={send} className="space-y-3 border-t border-line pt-3">
+          {form.text && <p className="text-sm">{form.text}</p>}
+          {form.label && (
+            <>
+              <label htmlFor="quote-note" className="block text-sm font-medium">
+                {form.label}
+              </label>
+              <textarea
+                id="quote-note"
+                className="input min-h-20"
+                placeholder={form.placeholder}
+                maxLength={200}
+                value={note}
+                onChange={(e) => setNote(e.target.value)}
+              />
+            </>
+          )}
+          <button className={`btn w-full ${choice === "LEAVE" ? "btn-secondary" : "btn-primary"}`} disabled={busy || (form.required && note.trim().length < 5)}>
+            {form.button}
+          </button>
+        </form>
+      )}
+    </div>
+  );
+}
+
+// Who pays and how much, for both sides to see.
+function CostCard({ request: r, isLandlord }) {
+  const you = isLandlord ? "Tenant" : "You";
+  const pending = r.status === "WORK_DONE" && r.tenantCharge > 0;
+  return (
+    <div className="card space-y-2 p-4">
+      <p className="font-semibold">Cost</p>
+      <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-sm">
+        <dt className="text-muted">Who pays</dt>
+        <dd>{PAYER_LABEL[r.payer]}</dd>
+        {r.quoteAmount != null && (
+          <>
+            <dt className="text-muted">Quote</dt>
+            <dd>
+              {kes(r.quoteAmount)}
+              {r.payer === "SHARED" && `, ${you.toLowerCase()} pay${isLandlord ? "s" : ""} ${kes(r.quoteTenantAmount)}`}
+            </dd>
+            <dt className="text-muted">Reason</dt>
+            <dd>{r.chargeReason}</dd>
+          </>
+        )}
+        {r.finalCost != null && (
+          <>
+            <dt className="text-muted">Final cost</dt>
+            <dd>{kes(r.finalCost)}</dd>
+          </>
+        )}
+        {r.tenantCharge != null && r.payer !== "LANDLORD" && (
+          <>
+            <dt className="text-muted">{you} pay{isLandlord ? "s" : ""}</dt>
+            <dd className="font-semibold">
+              {kes(r.tenantCharge)}
+              {r.chargeMethod && <span className="font-normal text-muted"> · {METHOD_LABEL[r.chargeMethod].toLowerCase()}</span>}
+            </dd>
+          </>
+        )}
+      </dl>
+      {r.charge && <p className="text-xs text-muted">Charged {formatDate(r.charge.createdAt)}. It shows under Charges.</p>}
+      {pending && (
+        <p className="text-xs text-muted">
+          {isLandlord ? "Recorded as a charge once the tenant confirms the fix." : "This is recorded as a charge when you confirm the fix."}
+        </p>
+      )}
     </div>
   );
 }
@@ -351,6 +700,11 @@ function TenantCheck({ request: r, onChanged }) {
       <div>
         <p className="font-semibold">Is it fixed?</p>
         <p className="text-sm text-muted">Your landlord marked this work done {timeAgo(r.workDoneAt)}. Please check it and let them know.</p>
+        {r.payer !== "LANDLORD" && r.tenantCharge > 0 && (
+          <p className="mt-2 text-sm">
+            Confirming also records your charge of <strong>{kes(r.tenantCharge)}</strong> ({METHOD_LABEL[r.chargeMethod].toLowerCase()}).
+          </p>
+        )}
       </div>
       {error && <Alert>{error}</Alert>}
 

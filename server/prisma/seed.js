@@ -9,6 +9,7 @@ const hours = (h) => new Date(Date.now() - h * 3600 * 1000);
 
 async function main() {
   // Clear old demo data (children first because of foreign keys).
+  await prisma.charge.deleteMany();
   await prisma.priorityOverride.deleteMany();
   await prisma.statusHistory.deleteMany();
   await prisma.requestPhoto.deleteMany();
@@ -19,7 +20,7 @@ async function main() {
 
   // Restart ids at 1 so the demo data always has the same ids
   // (the Postman collection relies on unit 4 and property 1).
-  for (const table of ["PriorityOverride", "StatusHistory", "RequestPhoto", "MaintenanceRequest", "Unit", "Property", "User"]) {
+  for (const table of ["Charge", "PriorityOverride", "StatusHistory", "RequestPhoto", "MaintenanceRequest", "Unit", "Property", "User"]) {
     await prisma.$executeRawUnsafe(`ALTER TABLE \`${table}\` AUTO_INCREMENT = 1`);
   }
 
@@ -46,7 +47,8 @@ async function main() {
   for (const [i, label] of ["A1", "A2", "B1", "B2"].entries()) {
     units.push(
       await prisma.unit.create({
-        data: { label, propertyId: property.id, tenantId: tenants[i]?.id ?? null },
+        // Each occupied unit holds a KES 10,000 deposit.
+        data: { label, propertyId: property.id, tenantId: tenants[i]?.id ?? null, depositAmount: tenants[i] ? 10000 : 0 },
       }),
     );
   }
@@ -78,6 +80,21 @@ async function main() {
       description: "The bedroom window frame is stuck and the window does not close fully at night.",
       priority: "MEDIUM", aiPriority: "MEDIUM", aiConfidence: 0.72, prioritySource: "AI", status: "WORK_DONE", ago: 50,
     },
+    // Tenant pays: one quote waiting for Faith's answer, one finished job
+    // charged to Kevin's deposit.
+    {
+      t: 1, title: "Kitchen window pane cracked", category: "STRUCTURAL", locationInUnit: "kitchen",
+      description: "The kitchen window glass cracked when the children's ball hit it.",
+      priority: "MEDIUM", aiPriority: "MEDIUM", aiConfidence: 0.66, prioritySource: "AI", status: "QUOTED", ago: 30,
+      quote: { payer: "TENANT", total: 1800, tenant: 1800, reason: "Glass broken by a ball, tenant damage" },
+    },
+    {
+      t: 2, title: "Kitchen sink blocked", category: "PLUMBING", locationInUnit: "kitchen",
+      description: "The kitchen sink is blocked and water drains very slowly.",
+      priority: "MEDIUM", aiPriority: "MEDIUM", aiConfidence: 0.81, prioritySource: "AI", status: "RESOLVED", ago: 200,
+      rating: 5, feedback: "Plumber was quick and clear about the cooking fat.",
+      quote: { payer: "SHARED", total: 2000, tenant: 1000, reason: "Blocked by cooking fat, shared with the landlord", charge: 1000, method: "DEPOSIT", finalCost: 1800 },
+    },
   ];
 
   for (const s of samples) {
@@ -102,21 +119,47 @@ async function main() {
         resolvedAt: s.status === "RESOLVED" ? hours(s.ago - 30) : null,
         rating: s.rating ?? null,
         feedback: s.feedback ?? null,
+        ...(s.quote && {
+          payer: s.quote.payer,
+          quoteAmount: s.quote.total,
+          quoteTenantAmount: s.quote.tenant,
+          chargeReason: s.quote.reason,
+          quotedAt: hours(s.ago - 4),
+          finalCost: s.quote.finalCost ?? null,
+          tenantCharge: s.quote.charge ?? null,
+          chargeMethod: s.quote.method ?? null,
+        }),
       },
     });
 
-    // Status timeline up to the current status. The tenant submits and,
-    // at the end, confirms the fix; the landlord does the steps between.
-    const flow = ["SUBMITTED", "ASSIGNED", "IN_PROGRESS", "WORK_DONE", "RESOLVED"];
+    if (s.quote?.charge) {
+      await prisma.charge.create({
+        data: { requestId: req.id, tenantId: tenant.id, unitId: unit.id, amount: s.quote.charge, reason: s.quote.reason, method: s.quote.method },
+      });
+    }
+
+    // Status timeline up to the current status. The tenant submits, answers
+    // any quote and, at the end, confirms the fix; the landlord does the rest.
+    const flow = s.quote
+      ? ["SUBMITTED", "ASSIGNED", "QUOTED", "IN_PROGRESS", "WORK_DONE", "RESOLVED"]
+      : ["SUBMITTED", "ASSIGNED", "IN_PROGRESS", "WORK_DONE", "RESOLVED"];
+    const kes = (n) => `KES ${n.toLocaleString("en-KE")}`;
+    const notes = {
+      QUOTED: s.quote && `Quote: ${kes(s.quote.total)}, tenant pays ${kes(s.quote.tenant)}. Reason: ${s.quote.reason}`,
+      IN_PROGRESS: s.quote && `Tenant accepted the quote (pays up to ${kes(s.quote.tenant)}).`,
+      WORK_DONE: s.quote?.charge && `Final cost ${kes(s.quote.finalCost)}. Tenant pays ${kes(s.quote.charge)}, from the deposit.`,
+      RESOLVED:
+        `Tenant confirmed the fix and rated it ${s.rating}/5.` + (s.quote?.charge ? ` ${kes(s.quote.charge)} charged, from the deposit.` : ""),
+    };
     const upTo = flow.indexOf(s.status);
     for (let i = 0; i <= upTo; i++) {
-      const byTenant = i === 0 || flow[i] === "RESOLVED";
+      const byTenant = i === 0 || flow[i] === "RESOLVED" || (s.quote && flow[i] === "IN_PROGRESS");
       await prisma.statusHistory.create({
         data: {
           requestId: req.id,
           fromStatus: i === 0 ? null : flow[i - 1],
           toStatus: flow[i],
-          note: flow[i] === "RESOLVED" ? `Tenant confirmed the fix and rated it ${s.rating}/5` : null,
+          note: notes[flow[i]] || null,
           changedById: byTenant ? tenant.id : landlord.id,
         },
       });

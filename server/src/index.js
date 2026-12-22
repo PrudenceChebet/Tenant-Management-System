@@ -5,6 +5,7 @@ import { prisma } from "./db.js";
 import { errorHandler } from "./lib/errors.js";
 import authRoutes from "./routes/auth.js";
 import requestRoutes from "./routes/requests.js";
+import chargeRoutes from "./routes/charges.js";
 import propertyRoutes from "./routes/properties.js";
 import photoRoutes from "./routes/photos.js";
 import { UPLOAD_DIR, usingCloudinary } from "./services/storage.js";
@@ -39,6 +40,7 @@ app.get("/api/health", async (_req, res) => {
 app.use("/api/auth", authRoutes);
 app.use("/api/requests/:id/photos", photoRoutes);
 app.use("/api/requests", requestRoutes);
+app.use("/api/charges", chargeRoutes);
 // Photos saved on this computer (only used when Cloudinary is not set up).
 app.use("/uploads", express.static(UPLOAD_DIR, { maxAge: "7d", immutable: true }));
 app.use("/api", propertyRoutes);

@@ -57,7 +57,7 @@ router.post("/", requireAuth, requireRole("TENANT"), receivePhotos, async (req, 
   if (request._count.photos + files.length > MAX_PHOTOS_PER_REQUEST) {
     throw new HttpError(400, `A request can have at most ${MAX_PHOTOS_PER_REQUEST} photos`);
   }
-  if (["RESOLVED", "CANCELLED"].includes(request.status)) {
+  if (["RESOLVED", "CANCELLED", "FIXED_BY_TENANT", "DECLINED_BY_TENANT"].includes(request.status)) {
     throw new HttpError(400, "This request is closed, so photos can't be added");
   }
 

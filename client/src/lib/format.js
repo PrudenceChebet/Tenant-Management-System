@@ -16,7 +16,11 @@ export const STATUS = {
   SUBMITTED: { label: "Submitted", className: "bg-sky-50 text-sky-800" },
   ASSIGNED: { label: "Assigned", className: "bg-violet-50 text-violet-800" },
   IN_PROGRESS: { label: "In progress", className: "bg-amber-50 text-amber-800" },
+  QUOTED: { label: "Quote sent", className: "bg-orange-50 text-orange-800 ring-1 ring-orange-300" },
+  DISPUTED: { label: "Quote disputed", className: "bg-red-50 text-red-800 ring-1 ring-red-300" },
   WORK_DONE: { label: "Work done", className: "bg-teal-50 text-teal-800 ring-1 ring-teal-300" },
+  FIXED_BY_TENANT: { label: "Fixed by tenant", className: "bg-emerald-50 text-emerald-800" },
+  DECLINED_BY_TENANT: { label: "Left as it is", className: "bg-slate-100 text-slate-600" },
   RESOLVED: { label: "Resolved", className: "bg-emerald-50 text-emerald-800" },
   CANCELLED: { label: "Cancelled", className: "bg-slate-100 text-slate-500" },
 };
@@ -28,20 +32,31 @@ export const PRIORITY = {
 };
 
 // Not finished: the tenant still has to confirm a WORK_DONE request.
-export const OPEN_STATUSES = ["SUBMITTED", "ASSIGNED", "IN_PROGRESS", "WORK_DONE"];
+export const OPEN_STATUSES = ["SUBMITTED", "ASSIGNED", "QUOTED", "DISPUTED", "IN_PROGRESS", "WORK_DONE"];
 // Still being worked on: photos and priority can change.
-export const ACTIVE_STATUSES = ["SUBMITTED", "ASSIGNED", "IN_PROGRESS"];
+export const ACTIVE_STATUSES = ["SUBMITTED", "ASSIGNED", "QUOTED", "DISPUTED", "IN_PROGRESS"];
+// Waiting for the tenant to answer: a quote, or a fix to check.
+export const TENANT_TURN = ["QUOTED", "WORK_DONE"];
 
 // What the landlord can move a request to next (same rules as the API).
 // The landlord stops at WORK_DONE; only the tenant can close a request.
 export const NEXT_STATUS = {
   SUBMITTED: ["ASSIGNED", "CANCELLED"],
   ASSIGNED: ["IN_PROGRESS", "CANCELLED"],
+  QUOTED: [],
+  DISPUTED: [],
   IN_PROGRESS: ["WORK_DONE"],
   WORK_DONE: [],
   RESOLVED: [],
+  FIXED_BY_TENANT: [],
+  DECLINED_BY_TENANT: [],
   CANCELLED: [],
 };
+
+// Money is whole Kenya shillings.
+export const kes = (n) => `KES ${Number(n).toLocaleString("en-KE")}`;
+export const PAYER_LABEL = { LANDLORD: "Landlord", TENANT: "Tenant", SHARED: "Shared" };
+export const METHOD_LABEL = { DEPOSIT: "Taken off the deposit", NEXT_RENT: "Added to next month's rent" };
 export const NEXT_STATUS_ACTION = {
   ASSIGNED: "Assign",
   IN_PROGRESS: "Start work",

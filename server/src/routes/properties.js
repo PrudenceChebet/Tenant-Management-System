@@ -18,12 +18,27 @@ async function ownProperty(landlordId, id) {
 }
 
 // GET /api/properties
+// Each unit also carries depositLeft: its deposit minus the repair charges
+// taken off it for the current tenant.
 router.get("/properties", landlordOnly, async (req, res) => {
   const properties = await prisma.property.findMany({
     where: { landlordId: req.user.id },
     orderBy: { name: "asc" },
     include: { units: { orderBy: { label: "asc" }, include: unitInclude } },
   });
+  const unitIds = properties.flatMap((p) => p.units.map((u) => u.id));
+  const deductions = await prisma.charge.findMany({
+    where: { unitId: { in: unitIds }, method: "DEPOSIT" },
+    select: { unitId: true, tenantId: true, amount: true },
+  });
+  for (const p of properties) {
+    for (const u of p.units) {
+      const used = deductions
+        .filter((d) => d.unitId === u.id && d.tenantId === u.tenantId)
+        .reduce((total, d) => total + d.amount, 0);
+      u.depositLeft = u.depositAmount - used;
+    }
+  }
   res.json({ properties });
 });
 
@@ -51,9 +66,13 @@ router.post("/properties/:id/units", landlordOnly, async (req, res) => {
   res.status(201).json({ unit });
 });
 
+const depositField = z.coerce.number({ message: "Deposit must be a number" }).int("Deposit must be whole shillings").min(0).max(10_000_000);
+
 const assignSchema = z.object({
   // Email of a registered tenant, or null to mark the unit vacant.
   tenantEmail: z.string().trim().toLowerCase().email().nullable(),
+  // Deposit the new tenant paid, in KES. Optional; set to 0 when vacated.
+  depositAmount: depositField.optional(),
 });
 
 // PUT /api/units/:id/tenant
@@ -63,7 +82,7 @@ router.put("/units/:id/tenant", landlordOnly, async (req, res) => {
   const unit = await prisma.unit.findUnique({ where: { id: unitId } });
   if (!unit) throw new HttpError(404, "Unit not found");
   await ownProperty(req.user.id, unit.propertyId);
-  const { tenantEmail } = validate(assignSchema, req.body);
+  const { tenantEmail, depositAmount } = validate(assignSchema, req.body);
 
   let tenantId = null;
   if (tenantEmail) {
@@ -75,7 +94,28 @@ router.put("/units/:id/tenant", landlordOnly, async (req, res) => {
     tenantId = tenant.id;
   }
 
-  const updated = await prisma.unit.update({ where: { id: unit.id }, data: { tenantId }, include: unitInclude });
+  // A new tenant (or none) starts with their own deposit; the same tenant keeps theirs.
+  const sameTenant = tenantId !== null && tenantId === unit.tenantId;
+  const deposit = tenantId === null ? 0 : (depositAmount ?? (sameTenant ? unit.depositAmount : 0));
+  const updated = await prisma.unit.update({
+    where: { id: unit.id },
+    data: { tenantId, depositAmount: deposit },
+    include: unitInclude,
+  });
+  res.json({ unit: updated });
+});
+
+// PUT /api/units/:id/deposit   { depositAmount }
+// Records the deposit the unit's current tenant paid.
+router.put("/units/:id/deposit", landlordOnly, async (req, res) => {
+  const unitId = Number(req.params.id);
+  if (!Number.isInteger(unitId)) throw new HttpError(404, "Unit not found");
+  const unit = await prisma.unit.findUnique({ where: { id: unitId } });
+  if (!unit) throw new HttpError(404, "Unit not found");
+  await ownProperty(req.user.id, unit.propertyId);
+  if (!unit.tenantId) throw new HttpError(400, "This unit is vacant. Link a tenant first.");
+  const { depositAmount } = validate(z.object({ depositAmount: depositField }), req.body);
+  const updated = await prisma.unit.update({ where: { id: unit.id }, data: { depositAmount }, include: unitInclude });
   res.json({ unit: updated });
 });
 

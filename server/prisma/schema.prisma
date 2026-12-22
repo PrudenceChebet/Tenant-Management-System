@@ -47,6 +47,10 @@ enum PrioritySource {
 // WORK_DONE: the landlord says the job is finished, the tenant has not
 // confirmed yet. RESOLVED: the tenant confirmed the fix (only the tenant
 // can close a request, the landlord cannot).
+// QUOTED: the tenant will pay all or part, and must answer the quote
+// before work starts. DISPUTED: the tenant disagrees with the quote.
+// FIXED_BY_TENANT and DECLINED_BY_TENANT close a quoted request without
+// the landlord doing the work.
 enum RequestStatus {
   SUBMITTED
   ASSIGNED
@@ -54,6 +58,23 @@ enum RequestStatus {
   WORK_DONE
   RESOLVED
   CANCELLED
+  QUOTED
+  DISPUTED
+  FIXED_BY_TENANT
+  DECLINED_BY_TENANT
+}
+
+// Who pays for a repair. The landlord pays unless a quote says otherwise.
+enum Payer {
+  LANDLORD
+  TENANT
+  SHARED
+}
+
+// How the tenant's share is collected. Payment itself happens outside the app.
+enum ChargeMethod {
+  DEPOSIT   // taken off the deposit
+  NEXT_RENT // added to next month's rent
 }
 
 // ---------- Models ----------
@@ -72,6 +93,7 @@ model User {
   requests      MaintenanceRequest[] @relation("TenantRequests")
   statusChanges StatusHistory[]
   overrides     PriorityOverride[]
+  charges       Charge[]           @relation("TenantCharges")
 }
 
 model Property {
@@ -92,10 +114,12 @@ model Unit {
   label      String  @db.VarChar(20) // e.g. "A3" or "House 12"
   propertyId Int
   tenantId   Int?    @unique // one tenant per unit, null when vacant
+  depositAmount Int  @default(0) // deposit held for the current tenant, in KES
 
   property Property             @relation(fields: [propertyId], references: [id], onDelete: Cascade)
   tenant   User?                @relation("UnitTenant", fields: [tenantId], references: [id])
   requests MaintenanceRequest[]
+  charges  Charge[]
 
   @@unique([propertyId, label])
 }
@@ -129,11 +153,22 @@ model MaintenanceRequest {
   feedback    String? @db.VarChar(500)
   reopenCount Int     @default(0) // times the tenant said "not fixed"
 
+  // Who pays. Amounts are whole Kenya shillings.
+  payer             Payer         @default(LANDLORD)
+  quoteAmount       Int?          // full estimated cost in the quote
+  quoteTenantAmount Int?          // the tenant's part of it
+  chargeReason      String?       @db.VarChar(200) // why the tenant pays, e.g. tenant damage
+  quotedAt          DateTime?
+  finalCost         Int?          // actual cost, entered at work done
+  tenantCharge      Int?          // what the tenant actually pays (never above the quote)
+  chargeMethod      ChargeMethod?
+
   tenant    User               @relation("TenantRequests", fields: [tenantId], references: [id])
   unit      Unit               @relation(fields: [unitId], references: [id])
   photos    RequestPhoto[]
   history   StatusHistory[]
   overrides PriorityOverride[]
+  charge    Charge?
 
   @@index([unitId, status])
   @@index([tenantId])
@@ -182,4 +217,23 @@ model PriorityOverride {
   changedBy User               @relation(fields: [changedById], references: [id])
 
   @@index([requestId])
+}
+
+// A tenant's share of a repair, recorded when the tenant confirms the fix.
+// It is only a record: the money is paid or deducted outside the app.
+model Charge {
+  id        Int          @id @default(autoincrement())
+  requestId Int          @unique
+  tenantId  Int
+  unitId    Int
+  amount    Int          // KES
+  reason    String       @db.VarChar(200)
+  method    ChargeMethod
+  createdAt DateTime     @default(now())
+
+  request MaintenanceRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  tenant  User               @relation("TenantCharges", fields: [tenantId], references: [id])
+  unit    Unit               @relation(fields: [unitId], references: [id])
+
+  @@index([tenantId])
 }

@@ -30,6 +30,12 @@ export const setToken = (token) => {
   }
 };
 
+// A readable message for an error from api(): the field problems when the
+// server sends them, otherwise the general message.
+export function errorText(err) {
+  return err.details?.length ? err.details.map((d) => d.message).join(". ") : err.message;
+}
+
 export async function api(path, { method = "GET", body } = {}) {
   const token = getToken();
   // Photos are sent as a form (FormData); everything else as JSON.
